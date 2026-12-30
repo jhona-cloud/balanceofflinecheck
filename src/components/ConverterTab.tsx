@@ -15,15 +15,16 @@ import {
 import {
   type ConvertProgress,
   type ConvertResult,
+  type OpfsStatus,
   type SavedOpfsIndex,
   canUseSaveFilePicker,
   convertLedgerToBin,
   deleteOpfsIndexFile,
+  diagnoseOpfsSupport,
   getStorageQuotaEstimate,
   listSavedOpfsIndexes,
   openOpfsIndexFile,
   pickBinSaveTarget,
-  probeOpfsWritable,
   suggestedBinFileName,
 } from '../lib/binConverter';
 import {
@@ -49,6 +50,7 @@ export function ConverterTab({ onOpenBinFile }: ConverterTabProps) {
   const [isDragging, setIsDragging] = useState(false);
 
   const [opfsSupported, setOpfsSupported] = useState<boolean | null>(null);
+  const [opfsStatus, setOpfsStatus] = useState<OpfsStatus | null>(null);
   const [savePickerSupported, setSavePickerSupported] = useState(false);
   const [outputChoice, setOutputChoice] = useState<OutputChoice>('opfs');
   const [quota, setQuota] = useState<{ usage: number; quota: number } | null>(null);
@@ -74,9 +76,11 @@ export function ConverterTab({ onOpenBinFile }: ConverterTabProps) {
     let active = true;
     const init = async () => {
       const canSave = canUseSaveFilePicker();
-      const canOpfs = await probeOpfsWritable();
+      const status = await diagnoseOpfsSupport();
+      const canOpfs = status === 'ok';
       if (!active) return;
       setSavePickerSupported(canSave);
+      setOpfsStatus(status);
       setOpfsSupported(canOpfs);
       if (canSave) {
         setOutputChoice('disk-picker');
@@ -506,10 +510,22 @@ export function ConverterTab({ onOpenBinFile }: ConverterTabProps) {
                   )}
                   {opfsSupported === false && !savePickerSupported && (
                     <span className="text-[12px] text-warn-ink">
-                      In-memory mode (browser storage unavailable in this context).
+                      {opfsStatus === 'iframe'
+                        ? 'In-memory mode (browser storage is blocked inside this embedded preview). Open the app directly in its own browser tab for disk streaming.'
+                        : opfsStatus === 'unsupported'
+                        ? 'In-memory mode (this browser does not support main-thread file streaming — Chrome or Edge recommended for large files).'
+                        : 'In-memory mode (browser storage is unavailable or restricted in this tab).'}
                     </span>
                   )}
                 </div>
+                {outputChoice === 'memory' && sourceFile.size > 250 * 1024 * 1024 && (
+                  <div className="mt-2.5 flex items-start gap-2 rounded-[8px] bg-warn-bg px-3 py-2 text-[11.5px] text-warn-ink">
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>
+                      This file is {formatBytes(sourceFile.size)}. In-memory conversion may run out of tab RAM — open the standalone app URL in Chrome or Edge to stream straight to disk or browser storage.
+                    </span>
+                  </div>
+                )}
                 {outputChoice === 'opfs' && freeQuota !== null && (
                   <p className="mt-2 mb-0 font-mono-num text-[11px] text-muted">
                     Estimated free browser storage: {formatBytes(freeQuota)}

@@ -28,7 +28,7 @@ import {
 
 const PRIMARY_BUCKETS = 32; // Top 5 bits of h0 (h0 >>> 27): ~45 MB/bucket for 60M addrs
 const PRIMARY_SHIFT = 27;
-const WRITE_BUF_RECORDS = 1024; // 24 KB staging buffer per primary bucket (~768 KB total)
+const WRITE_BUF_RECORDS = 4096; // 96 KB staging buffer per primary bucket (~3 MB total)
 const CHUNK_SATS_FLUSH = 1e15;
 const SAMPLE_TARGET = 250;
 
@@ -127,26 +127,39 @@ export async function pickBinSaveTarget(
   }
 }
 
-export async function probeOpfsWritable(): Promise<boolean> {
+export type OpfsStatus = 'ok' | 'iframe' | 'unsupported' | 'blocked';
+
+export async function diagnoseOpfsSupport(): Promise<OpfsStatus> {
   if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) {
-    return false;
+    return 'unsupported';
   }
+  const inIframe = (() => {
+    try {
+      return typeof window !== 'undefined' && window.self !== window.top;
+    } catch {
+      return true;
+    }
+  })();
   try {
     const root = await navigator.storage.getDirectory();
     const probeName = `__ll_probe_${Date.now()}`;
     const fh = await root.getFileHandle(probeName, { create: true });
     if (typeof fh.createWritable !== 'function') {
       await root.removeEntry(probeName).catch(() => {});
-      return false;
+      return 'unsupported';
     }
     const w = await fh.createWritable();
     await w.write(new Uint8Array([1]));
     await w.close();
     await root.removeEntry(probeName).catch(() => {});
-    return true;
+    return 'ok';
   } catch {
-    return false;
+    return inIframe ? 'iframe' : 'blocked';
   }
+}
+
+export async function probeOpfsWritable(): Promise<boolean> {
+  return (await diagnoseOpfsSupport()) === 'ok';
 }
 
 export async function listSavedOpfsIndexes(): Promise<SavedOpfsIndex[]> {
@@ -678,13 +691,28 @@ export async function convertLedgerToBin({
     bucketStore = new MemoryBucketStore();
   }
 
-  // Per-primary-bucket staging buffers (24 KB * 32 = 768 KB total RAM!)
+  // Per-primary-bucket staging buffers (96 KB * 32 = ~3 MB total RAM), dynamically grown if needed
+  const stageCaps = new Uint32Array(PRIMARY_BUCKETS);
+  stageCaps.fill(WRITE_BUF_RECORDS);
   const stageBufs = Array.from(
     { length: PRIMARY_BUCKETS },
     () => new Uint8Array(WRITE_BUF_RECORDS * BIN_RECORD_SIZE)
   );
   const stageDvs = stageBufs.map((b) => new DataView(b.buffer));
   const stageCounts = new Uint32Array(PRIMARY_BUCKETS);
+  const stageQueued = new Uint8Array(PRIMARY_BUCKETS);
+
+  const ensureStageCapacity = (primary: number, needed: number) => {
+    const currentCap = stageCaps[primary];
+    if (needed <= currentCap) return;
+    let nextCap = currentCap * 2;
+    while (nextCap < needed) nextCap *= 2;
+    const grown = new Uint8Array(nextCap * BIN_RECORD_SIZE);
+    grown.set(stageBufs[primary].subarray(0, stageCounts[primary] * BIN_RECORD_SIZE));
+    stageBufs[primary] = grown;
+    stageDvs[primary] = new DataView(grown.buffer);
+    stageCaps[primary] = nextCap;
+  };
 
   let entriesWritten = 0;
   let linesProcessed = 0;
@@ -703,6 +731,7 @@ export async function convertLedgerToBin({
 
   const flushStage = async (primary: number) => {
     const n = stageCounts[primary];
+    stageQueued[primary] = 0;
     if (n === 0) return;
     await bucketStore.append(primary, stageBufs[primary].subarray(0, n * BIN_RECORD_SIZE));
     stageCounts[primary] = 0;
@@ -718,6 +747,9 @@ export async function convertLedgerToBin({
     const primary = kh0 >>> PRIMARY_SHIFT;
 
     const c = stageCounts[primary];
+    if (c >= stageCaps[primary]) {
+      ensureStageCapacity(primary, c + 1);
+    }
     const dv = stageDvs[primary];
     const off = c * BIN_RECORD_SIZE;
     dv.setUint32(off, kh0, true);
@@ -728,7 +760,8 @@ export async function convertLedgerToBin({
 
     const nextC = c + 1;
     stageCounts[primary] = nextC;
-    if (nextC >= WRITE_BUF_RECORDS) {
+    if (nextC >= WRITE_BUF_RECORDS && stageQueued[primary] === 0) {
+      stageQueued[primary] = 1;
       pendingFlushPrimaries.push(primary);
     }
 
@@ -859,17 +892,17 @@ export async function convertLedgerToBin({
             processLine(decoder.decode(combined.subarray(lineStart, lineEnd)));
           }
           lineStart = i + 1;
+
+          if (pendingFlushPrimaries.length > 0) {
+            for (let pIdx = 0; pIdx < pendingFlushPrimaries.length; pIdx++) {
+              await flushStage(pendingFlushPrimaries[pIdx]);
+            }
+            pendingFlushPrimaries.length = 0;
+          }
         }
       }
 
       leftover = lineStart < len ? combined.slice(lineStart) : new Uint8Array(0);
-
-      if (pendingFlushPrimaries.length > 0) {
-        for (let i = 0; i < pendingFlushPrimaries.length; i++) {
-          await flushStage(pendingFlushPrimaries[i]);
-        }
-        pendingFlushPrimaries.length = 0;
-      }
 
       const now = performance.now();
       if (now - lastReport >= 110) {
