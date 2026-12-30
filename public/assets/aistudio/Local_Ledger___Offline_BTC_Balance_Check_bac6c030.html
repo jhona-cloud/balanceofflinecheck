@@ -1,0 +1,291 @@
+From: <Saved by Blink>
+Snapshot-Content-Location: https://preview-sandbox--6b34878decb2fb8b885275e4.base44.app/local-ledger-offline.html
+Subject: =?utf-8?Q?Local=20Ledger=20=E2=80=94=20Offline=20BTC=20Balance=20Check?=
+Date: Wed, 30 Dec 2026 12:34:56 +0800
+MIME-Version: 1.0
+Content-Type: multipart/related;
+	type="text/html";
+	boundary="----MultipartBoundary--ljZoPP8LU2BKKUZ8GEvAeaXtObC7082zsTWCix0m05----"
+
+
+------MultipartBoundary--ljZoPP8LU2BKKUZ8GEvAeaXtObC7082zsTWCix0m05----
+Content-Type: text/html
+Content-ID: <frame-979034A9FFE6AB35CF3E955D2D69897F@mhtml.blink>
+Content-Transfer-Encoding: binary
+Content-Location: https://preview-sandbox--6b34878decb2fb8b885275e4.base44.app/local-ledger-offline.html
+
+<!DOCTYPE html><html lang="en"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8"><link rel="stylesheet" type="text/css" href="cid:css-3adda531-0044-45d2-8ba2-711c9ed692be@mhtml.blink" />
+
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Local Ledger — Offline BTC Balance Check</title>
+
+</head>
+<body>
+<header>
+  <div class="wrap bar">
+    <div class="brand">
+      <span class="mark">₿</span>
+      <span><b>Local Ledger</b><small>offline balance checks</small></span>
+    </div>
+    <span class="pill"><span class="dot"></span>no network calls</span>
+  </div>
+</header>
+
+<main class="wrap">
+  <h1>Your balances, checked <em>without a network.</em></h1>
+  <p class="sub">Drop your gzipped address dump — it is decompressed and indexed right here in the page. No upload, no API, works with the internet off.</p>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>Your balance file</h2>
+        <p>address,balance pairs · gzip · csv · tsv · txt</p>
+      </div>
+    </div>
+    <div class="card-body" id="loadBody"><div class="drop" data-pick="1" role="button" tabindex="0"><div class="drop-ico">⤒</div><p class="drop-t"><b>Choose your .gz file</b> or drop it here</p><p class="drop-s">address,balance pairs · gzip, csv, tsv or txt</p><button type="button" class="btn" data-pick="1">Select file</button></div></div>
+    
+  </section>
+
+  
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>Check a balance</h2>
+        <p id="lookupHint">Load your file above to start checking.</p>
+      </div>
+      <div class="seg" id="modeSeg">
+        <button type="button" data-mode="single" class="on">One</button>
+        <button type="button" data-mode="many">Many</button>
+      </div>
+    </div>
+    <form class="card-body" id="lookupForm" autocomplete="off">
+      <div class="row-inline" id="singleRow">
+        <input class="input mono grow" id="singleInput" placeholder="bc1q… or 1… or 3…" spellcheck="false" autocapitalize="off" disabled="">
+        <button class="btn" type="submit" id="singleBtn" disabled="">Check balance</button>
+      </div>
+
+      
+
+      
+
+      
+    </form>
+    <div id="results"></div>
+  </section>
+
+  
+
+  
+
+  <footer>
+    <span>Runs entirely on your device. Nothing is uploaded.</span>
+    <span class="mono">gzip · csv · tsv · txt</span>
+  </footer>
+</main>
+
+
+
+
+
+
+</body></html>
+------MultipartBoundary--ljZoPP8LU2BKKUZ8GEvAeaXtObC7082zsTWCix0m05----
+Content-Type: text/css
+Content-Transfer-Encoding: binary
+Content-Location: cid:css-3adda531-0044-45d2-8ba2-711c9ed692be@mhtml.blink
+
+@charset "utf-8";
+
+:root { --bg: #faf7f2; --fg: #1c1917; --card: #ffffff; --muted: #78716c; --line: #e8e2d9; --primary: #dc5f16; --primary-ink: #fffdfa; --accent: #fdf2e8; --ok: #047857; --okbg: #ecfdf5; --bad: #b91c1c; --badbg: #fef2f2; --mono: ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+
+* { box-sizing: border-box; }
+
+html { text-size-adjust: 100%; }
+
+body { margin: 0px; background-position-x: ; background-position-y: ; background-repeat: ; background-attachment: ; background-origin: ; background-clip: ; background-color: ; color: var(--fg); font-size: 15px; line-height: 1.5; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background-image: radial-gradient(rgba(28, 25, 23, 0.035) 1px, transparent 1px); background-size: 24px 24px; }
+
+.wrap { max-width: 1060px; margin: 0px auto; padding: 0px 20px; }
+
+header { position: sticky; top: 0px; z-index: 5; border-bottom: 1px solid var(--line); background: rgba(250, 247, 242, 0.92); backdrop-filter: blur(8px); }
+
+.bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 60px; }
+
+.brand { display: flex; align-items: center; gap: 10px; }
+
+.mark { width: 30px; height: 30px; border-radius: 9px; background: var(--fg); color: var(--bg); display: grid; place-items: center; font-family: var(--mono); font-size: 15px; }
+
+.brand b { font-size: 14px; letter-spacing: -0.01em; display: block; }
+
+.brand small { display: block; font-size: 9px; letter-spacing: 0.18em; text-transform: uppercase; color: var(--muted); margin-top: 3px; }
+
+.pill { display: inline-flex; align-items: center; gap: 6px; font-size: 9px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--muted); }
+
+.dot { width: 6px; height: 6px; border-radius: 50%; background: rgb(16, 185, 129); }
+
+h1 { font-size: clamp(27px, 6vw, 40px); line-height: 1.05; letter-spacing: -0.03em; margin: 32px 0px 0px; font-weight: 700; }
+
+h1 em { font-family: Georgia, "Times New Roman", serif; font-style: italic; font-weight: 400; color: var(--primary); }
+
+.sub { color: var(--muted); max-width: 54ch; margin: 12px 0px 0px; font-size: 14px; }
+
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; margin-top: 16px; overflow: hidden; box-shadow: rgba(28, 25, 23, 0.04) 0px 1px 2px, rgba(28, 25, 23, 0.35) 0px 18px 40px -30px; }
+
+.card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 13px 16px; border-bottom: 1px solid var(--line); }
+
+.card-head h2 { font-size: 13px; margin: 0px; letter-spacing: -0.01em; }
+
+.card-head p { margin: 2px 0px 0px; font-size: 11.5px; color: var(--muted); }
+
+.card-body { padding: 16px; }
+
+.seg { display: inline-flex; padding: 2px; border: 1px solid var(--line); border-radius: 9px; background: rgb(244, 240, 234); }
+
+.seg button { border: 0px; background: transparent; color: var(--muted); font-style: inherit; font-variant: inherit; font-weight: inherit; font-stretch: inherit; line-height: inherit; font-family: inherit; font-optical-sizing: inherit; font-size-adjust: inherit; font-kerning: inherit; font-feature-settings: inherit; font-variation-settings: inherit; font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase; padding: 4px 10px; border-radius: 7px; cursor: pointer; }
+
+.seg button.on { background: var(--card); color: var(--fg); box-shadow: rgba(28, 25, 23, 0.08) 0px 1px 2px; }
+
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 40px; padding: 0px 16px; border-radius: 9px; border: 1px solid var(--primary); background: var(--primary); color: var(--primary-ink); font-style: inherit; font-variant: inherit; font-stretch: inherit; line-height: inherit; font-family: inherit; font-optical-sizing: inherit; font-size-adjust: inherit; font-kerning: inherit; font-feature-settings: inherit; font-variation-settings: inherit; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+
+.btn:hover { filter: brightness(0.95); }
+
+.btn:disabled { opacity: 0.5; cursor: not-allowed; filter: none; }
+
+.btn.ghost { background: transparent; border-color: var(--line); color: var(--fg); font-weight: 500; }
+
+.btn.ghost:hover { background: var(--accent); filter: none; }
+
+.btn.sm { height: 30px; padding: 0px 10px; font-size: 11.5px; }
+
+.btn.icon { width: 28px; height: 28px; padding: 0px; font-size: 15px; line-height: 1; }
+
+.input { width: 100%; height: 44px; padding: 0px 12px; border: 1px solid rgb(221, 214, 202); border-radius: 9px; background: var(--card); color: var(--fg); font-style: inherit; font-variant: inherit; font-weight: inherit; font-stretch: inherit; line-height: inherit; font-family: inherit; font-optical-sizing: inherit; font-size-adjust: inherit; font-kerning: inherit; font-feature-settings: inherit; font-variation-settings: inherit; font-size: 14px; }
+
+.input:focus { outline: rgba(220, 95, 22, 0.35) solid 2px; outline-offset: 1px; border-color: var(--primary); }
+
+.input:disabled { opacity: 0.6; }
+
+textarea.input { height: auto; min-height: 112px; padding: 10px 12px; line-height: 1.6; resize: vertical; }
+
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+
+.row-inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.row-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+
+.grow { flex: 1 1 0%; min-width: 0px; }
+
+.hint { font-size: 11.5px; color: var(--muted); margin: 0px; }
+
+.err { display: flex; gap: 6px; align-items: center; font-size: 11.5px; color: var(--bad); margin: 10px 0px 0px; }
+
+.eyebrow { font-size: 9.5px; letter-spacing: 0.18em; text-transform: uppercase; color: var(--muted); margin: 0px; }
+
+.drop { display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; padding: 26px 16px; border: 1.5px dashed rgb(216, 209, 196); border-radius: 12px; background: rgb(252, 250, 247); cursor: pointer; transition: border-color 0.15s, background 0.15s; }
+
+.drop:hover, .drop.over { border-color: var(--primary); background: var(--accent); }
+
+.drop-ico { font-size: 20px; color: var(--primary); line-height: 1; }
+
+.drop-t { margin: 0px; font-size: 13px; }
+
+.drop-s { margin: 0px; font-size: 11.5px; color: var(--muted); }
+
+.drop .btn { margin-top: 8px; height: 34px; font-size: 12px; }
+
+.loaded-main { display: flex; align-items: center; gap: 12px; }
+
+.file-ico { width: 34px; height: 34px; border-radius: 9px; background: var(--accent); color: var(--primary); display: grid; place-items: center; font-size: 15px; }
+
+.file-name { margin: 0px; font-size: 13px; font-weight: 600; word-break: break-all; }
+
+.file-meta { margin: 2px 0px 0px; font-size: 11.5px; color: var(--muted); }
+
+.warn { margin: 12px 0px 0px; padding: 8px 10px; border-radius: 8px; background: rgb(255, 251, 235); color: rgb(146, 64, 14); font-size: 11.5px; }
+
+.stats { display: grid; grid-template-columns: 1fr 1fr; }
+
+.cell { padding: 12px 16px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+
+.cell:nth-child(2n) { border-right: 0px; }
+
+.cell:nth-child(n+3) { border-bottom: 0px; }
+
+.stat { margin: 3px 0px 0px; font-family: var(--mono); font-size: 13px; font-weight: 600; letter-spacing: -0.02em; word-break: break-word; }
+
+@media (min-width: 820px) {
+  .stats { grid-template-columns: repeat(4, 1fr); }
+  .cell { border-bottom: 0px; }
+  .cell:nth-child(2n) { border-right: 1px solid var(--line); }
+  .cell:last-child { border-right: 0px; }
+}
+
+.bar-track { height: 4px; border-radius: 99px; background: rgb(238, 232, 222); overflow: hidden; margin-top: 10px; }
+
+.bar-fill { height: 100%; border-radius: 99px; background: var(--primary); width: 0px; transition: width 0.2s; }
+
+.bar-fill.indet { width: 35%; animation: 1.2s ease-in-out 0s infinite normal none running slide; }
+
+@keyframes slide { 
+  0% { margin-left: -35%; }
+  100% { margin-left: 100%; }
+}
+
+.spin { width: 14px; height: 14px; border-width: 2px; border-style: solid; border-right-color: rgb(230, 223, 211); border-bottom-color: rgb(230, 223, 211); border-left-color: rgb(230, 223, 211); border-image: initial; border-top-color: var(--primary); border-radius: 50%; display: inline-block; animation: 0.7s linear 0s infinite normal none running spin; }
+
+@keyframes spin { 
+  100% { transform: rotate(360deg); }
+}
+
+.results-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--line); background: rgb(250, 247, 242); }
+
+.strong { font-weight: 600; }
+
+.scroll { overflow-x: auto; }
+
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+
+th { font-size: 9.5px; letter-spacing: 0.18em; text-transform: uppercase; color: var(--muted); font-weight: 400; text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+
+th.r, td.r { text-align: right; }
+
+td { padding: 10px 12px; border-bottom: 1px solid rgb(241, 236, 227); font-size: 12px; }
+
+tr:last-child td { border-bottom: 0px; }
+
+td.mono { white-space: nowrap; }
+
+.dim { color: var(--muted); font-size: 11px; }
+
+.tag { display: inline-block; padding: 2px 8px; border-radius: 99px; background: rgb(241, 236, 227); color: var(--muted); font-size: 9.5px; letter-spacing: 0.1em; text-transform: uppercase; white-space: nowrap; }
+
+.tag.ok { background: var(--okbg); color: var(--ok); }
+
+@media (max-width: 640px) {
+  .hide-sm { display: none; }
+}
+
+.top-row { display: flex; align-items: center; gap: 10px; padding: 9px 0px; border-bottom: 1px solid rgb(241, 236, 227); }
+
+.top-row:last-child { border-bottom: 0px; }
+
+.rank { font-family: var(--mono); font-size: 10px; color: var(--muted); width: 16px; }
+
+.addr { margin: 0px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.mini { height: 3px; border-radius: 99px; background: rgb(241, 236, 227); margin-top: 5px; overflow: hidden; }
+
+.mini div { height: 100%; background: var(--primary); border-radius: 99px; opacity: 0.75; }
+
+.hist-row { display: flex; align-items: center; gap: 10px; padding: 9px 0px; border-bottom: 1px solid rgb(241, 236, 227); }
+
+.hist-row:last-child { border-bottom: 0px; }
+
+.hist-val { text-align: right; }
+
+.hist-val p { margin: 0px; font-size: 12px; }
+
+footer { padding: 22px 0px 34px; font-size: 11px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px; justify-content: space-between; }
+
+[hidden] { display: none !important; }
+------MultipartBoundary--ljZoPP8LU2BKKUZ8GEvAeaXtObC7082zsTWCix0m05------

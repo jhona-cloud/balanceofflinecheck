@@ -1,0 +1,81 @@
+@import "tailwindcss";
+
+@theme {
+  --color-paper: #faf7f2;
+  --color-ink: #1c1917;
+  --color-card: #ffffff;
+  --color-muted: #78716c;
+  --color-line: #e8e2d9;
+  --color-line-soft: #f1ece3;
+  --color-line-input: #ddd6ca;
+  --color-line-drop: #d8d1c4;
+  --color-surface-seg: #f4f0ea;
+  --color-surface-drop: #fcfaf7;
+  --color-primary: #dc5f16;
+  --color-primary-ink: #fffdfa;
+  --color-accent: #fdf2e8;
+  --color-ok: #047857;
+  --color-ok-bg: #ecfdf5;
+  --color-bad: #b91c1c;
+  --color-bad-bg: #fef2f2;
+  --color-warn-ink: #92400e;
+  --color-warn-bg: #fffbeb;
+  --font-serif-accent: Georgia, "Times New Roman", serif;
+  --font-mono-ledger: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@layer base {
+  html {
+    text-size-adjust: 100%;
+    background-color: var(--color-paper);
+    color: var(--color-ink);
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--color-paper);
+    color: var(--color-ink);
+    font-size: 15px;
+    line-height: 1.5;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    background-image: radial-gradient(rgba(28, 25, 23, 0.038) 1px, transparent 1px);
+    background-size: 24px 24px;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.ledger-card {
+  background-color: var(--color-card);
+  border: 1px solid var(--color-line);
+  border-radius: 14px;
+  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.04), 0 18px 40px -30px rgba(28, 25, 23, 0.35);
+}
+
+.font-mono-num {
+  font-family: var(--font-mono-ledger);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+
+@keyframes ledger-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.progress-indet {
+  width: 35%;
+  animation: ledger-slide 1.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progress-indet {
+    animation: none;
+    width: 100%;
+    opacity: 0.45;
+  }
+}

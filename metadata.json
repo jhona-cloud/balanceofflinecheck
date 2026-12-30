@@ -1,0 +1,6 @@
+{
+  "name": "Local Ledger — Offline BTC Balance Check",
+  "description": "Decompress and index gzipped Bitcoin address balance dumps entirely in your browser with zero network calls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
