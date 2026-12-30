@@ -15,10 +15,10 @@ import type { BatchCheckpoint } from '../lib/checkpoint';
 import {
   type LookupResult,
   buildResultsCsv,
+  extractAddresses,
   formatBtc,
   formatNumber,
   formatSats,
-  parseAddressList,
 } from '../lib/ledger';
 
 export type LookupMode = 'single' | 'many';
@@ -39,6 +39,7 @@ interface LookupCardProps {
   lastMode: LookupMode | null;
   batchCheckpoint: BatchCheckpoint | null;
   isBatchRunning: boolean;
+  batchRate: number;
   onCheckSingle: (address: string) => void;
   onCheckMany: (addresses: string[]) => void;
   onPauseBatch: () => void;
@@ -63,6 +64,7 @@ export function LookupCard({
   lastMode,
   batchCheckpoint,
   isBatchRunning,
+  batchRate,
   onCheckSingle,
   onCheckMany,
   onPauseBatch,
@@ -77,8 +79,13 @@ export function LookupCard({
   const [copiedAddr, setCopiedAddr] = useState<string | null>(null);
   const [copiedCsv, setCopiedCsv] = useState(false);
   const [inputError, setInputError] = useState<string | null>(null);
+  const [btcOnly, setBtcOnly] = useState(true);
 
-  const parsedBatch = useMemo(() => parseAddressList(batchQuery), [batchQuery]);
+  const extracted = useMemo(
+    () => extractAddresses(batchQuery, btcOnly),
+    [batchQuery, btcOnly]
+  );
+  const parsedBatch = extracted.addresses;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -96,7 +103,11 @@ export function LookupCard({
       onCheckSingle(trimmed);
     } else {
       if (parsedBatch.length === 0) {
-        setInputError('Paste or import at least one address.');
+        setInputError(
+          btcOnly && extracted.totalTokens > 0
+            ? 'No valid Bitcoin addresses detected. Uncheck "BTC addresses only" to check all tokens.'
+            : 'Paste or import at least one address.'
+        );
         return;
       }
       onCheckMany(parsedBatch);
@@ -203,13 +214,13 @@ export function LookupCard({
   const hasPendingBatch =
     batchCheckpoint !== null &&
     batchCheckpoint.status !== 'done' &&
-    batchCheckpoint.cursor < batchCheckpoint.addresses.length;
+    batchCheckpoint.cursor < batchCheckpoint.total;
 
   const batchPct =
-    batchCheckpoint && batchCheckpoint.addresses.length > 0
+    batchCheckpoint && batchCheckpoint.total > 0
       ? Math.min(
           100,
-          Math.round((batchCheckpoint.cursor / batchCheckpoint.addresses.length) * 100)
+          Math.round((batchCheckpoint.cursor / batchCheckpoint.total) * 100)
         )
       : 0;
 
@@ -309,8 +320,8 @@ export function LookupCard({
             <input
               ref={listFileRef}
               type="file"
-              accept=".txt,.csv,.tsv,text/plain,text/csv"
-              className="hidden"
+              className="sr-only"
+              tabIndex={-1}
               onChange={handleImportList}
             />
             <textarea
@@ -333,9 +344,28 @@ export function LookupCard({
                   {parsedBatch.length === 0
                     ? '0 unique addresses'
                     : `${formatNumber(parsedBatch.length)} unique ${
-                        parsedBatch.length === 1 ? 'address' : 'addresses'
-                      }`}
+                        btcOnly ? 'BTC ' : ''
+                      }${parsedBatch.length === 1 ? 'address' : 'addresses'}`}
+                  {btcOnly && extracted.skippedTokens > 0 && (
+                    <>
+                      <span aria-hidden="true"> · </span>
+                      <span>{formatNumber(extracted.skippedTokens)} skipped</span>
+                    </>
+                  )}
                 </p>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-muted select-none">
+                  <input
+                    type="checkbox"
+                    checked={btcOnly}
+                    disabled={isBatchRunning}
+                    onChange={(e) => {
+                      setBtcOnly(e.target.checked);
+                      setInputError(null);
+                    }}
+                    className="h-3.5 w-3.5 cursor-pointer accent-primary"
+                  />
+                  BTC addresses only
+                </label>
                 <button
                   type="button"
                   disabled={!ready || isBatchRunning}
@@ -391,8 +421,26 @@ export function LookupCard({
                 <span className="text-muted" aria-hidden="true"> · </span>
                 <span className="text-muted">
                   {formatNumber(batchCheckpoint.cursor)} /{' '}
-                  {formatNumber(batchCheckpoint.addresses.length)} ({batchPct}%)
+                  {formatNumber(batchCheckpoint.total)} ({batchPct}%)
                 </span>
+                <span className="text-muted" aria-hidden="true"> · </span>
+                <span className="text-ok font-medium">
+                  {formatNumber(batchCheckpoint.foundCount)} found
+                </span>
+                {batchCheckpoint.foundCount > 0 && (
+                  <>
+                    <span className="text-muted" aria-hidden="true"> · </span>
+                    <span className="text-ink">
+                      {formatBtc(BigInt(batchCheckpoint.totalSats || '0'), true)} BTC
+                    </span>
+                  </>
+                )}
+                {isBatchRunning && batchRate > 0 && (
+                  <>
+                    <span className="text-muted" aria-hidden="true"> · </span>
+                    <span className="text-muted">{formatNumber(batchRate)}/s</span>
+                  </>
+                )}
               </p>
             </div>
 
@@ -520,7 +568,7 @@ export function LookupCard({
         </div>
       )}
 
-      {results && summary && !singleResult && (
+      {!isBatchRunning && results && summary && !singleResult && (
         <div>
           <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-line bg-paper px-4 py-2.5">
             <p className="m-0 font-mono-num text-[12px] text-ink">

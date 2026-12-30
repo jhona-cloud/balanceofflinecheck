@@ -20,6 +20,7 @@ const KEY_SESSION = 'session';
 const KEY_FILE_HANDLE = 'fileHandle';
 const KEY_SOURCE_FILE = 'sourceFile';
 const KEY_BATCH = 'active';
+const KEY_BATCH_QUEUE = 'queue';
 const MAX_CACHED_SOURCE_BYTES = 500 * 1024 * 1024;
 
 export type CheckpointStatus = 'indexing' | 'paused' | 'ready';
@@ -76,7 +77,24 @@ export interface SessionSnapshot {
   updatedAt: number;
 }
 
+export interface BatchHit {
+  idx: number;
+  address: string;
+  matchedAddress: string | null;
+  sats: number;
+}
+
 export interface BatchCheckpoint {
+  status: 'running' | 'paused' | 'done';
+  total: number;
+  cursor: number;
+  foundCount: number;
+  totalSats: string;
+  hits: BatchHit[];
+  updatedAt: number;
+}
+
+interface LegacyBatchCheckpoint {
   status: 'running' | 'paused' | 'done';
   addresses: string[];
   cursor: number;
@@ -539,17 +557,17 @@ export async function loadSessionSnapshot(): Promise<SessionSnapshot | null> {
   }
 }
 
-export async function saveBatchCheckpoint(batch: BatchCheckpoint | null): Promise<void> {
+export async function saveBatchStart(
+  addresses: string[],
+  meta: BatchCheckpoint
+): Promise<void> {
   try {
     const db = await openDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_BATCH, 'readwrite');
       const store = tx.objectStore(STORE_BATCH);
-      if (batch) {
-        store.put(batch, KEY_BATCH);
-      } else {
-        store.delete(KEY_BATCH);
-      }
+      store.put(addresses, KEY_BATCH_QUEUE);
+      store.put(meta, KEY_BATCH);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -558,15 +576,109 @@ export async function saveBatchCheckpoint(batch: BatchCheckpoint | null): Promis
   }
 }
 
-export async function loadBatchCheckpoint(): Promise<BatchCheckpoint | null> {
+export async function saveBatchProgress(meta: BatchCheckpoint): Promise<void> {
   try {
     const db = await openDb();
-    return await new Promise<BatchCheckpoint | null>((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_BATCH, 'readwrite');
+      tx.objectStore(STORE_BATCH).put(meta, KEY_BATCH);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Best effort
+  }
+}
+
+export async function clearBatchCheckpoint(): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_BATCH, 'readwrite');
+      const store = tx.objectStore(STORE_BATCH);
+      store.delete(KEY_BATCH);
+      store.delete(KEY_BATCH_QUEUE);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Best effort
+  }
+}
+
+export async function loadBatchQueue(): Promise<string[] | null> {
+  try {
+    const db = await openDb();
+    return await new Promise<string[] | null>((resolve, reject) => {
       const tx = db.transaction(STORE_BATCH, 'readonly');
-      const req = tx.objectStore(STORE_BATCH).get(KEY_BATCH);
-      req.onsuccess = () => resolve((req.result as BatchCheckpoint | undefined) ?? null);
+      const req = tx.objectStore(STORE_BATCH).get(KEY_BATCH_QUEUE);
+      req.onsuccess = () => {
+        const res = req.result;
+        resolve(Array.isArray(res) ? (res as string[]) : null);
+      };
       req.onerror = () => reject(req.error);
     });
+  } catch {
+    return null;
+  }
+}
+
+export async function loadBatchCheckpoint(): Promise<{
+  meta: BatchCheckpoint;
+  legacyAddresses?: string[];
+} | null> {
+  try {
+    const db = await openDb();
+    return await new Promise<{ meta: BatchCheckpoint; legacyAddresses?: string[] } | null>(
+      (resolve, reject) => {
+        const tx = db.transaction(STORE_BATCH, 'readonly');
+        const req = tx.objectStore(STORE_BATCH).get(KEY_BATCH);
+        req.onsuccess = () => {
+          const raw = req.result as BatchCheckpoint | LegacyBatchCheckpoint | undefined;
+          if (!raw) {
+            resolve(null);
+            return;
+          }
+          if ('total' in raw && Array.isArray(raw.hits)) {
+            resolve({ meta: raw });
+            return;
+          }
+          // Migrate legacy O(N^2) checkpoint format on read
+          const legacy = raw as LegacyBatchCheckpoint;
+          if (Array.isArray(legacy.addresses) && Array.isArray(legacy.results)) {
+            const hits: BatchHit[] = [];
+            let totalSats = 0n;
+            for (let i = 0; i < legacy.results.length; i++) {
+              const r = legacy.results[i];
+              if (r.found) {
+                hits.push({
+                  idx: i,
+                  address: r.address,
+                  matchedAddress: r.matchedAddress,
+                  sats: r.sats,
+                });
+                totalSats += BigInt(r.sats);
+              }
+            }
+            resolve({
+              meta: {
+                status: legacy.status,
+                total: legacy.addresses.length,
+                cursor: legacy.cursor,
+                foundCount: hits.length,
+                totalSats: totalSats.toString(),
+                hits,
+                updatedAt: legacy.updatedAt,
+              },
+              legacyAddresses: legacy.addresses,
+            });
+            return;
+          }
+          resolve(null);
+        };
+        req.onerror = () => reject(req.error);
+      }
+    );
   } catch {
     return null;
   }

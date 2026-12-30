@@ -430,10 +430,18 @@ export interface LoadedLedger {
   stats: LedgerStats;
 }
 
+const RE_BASE58_BTC = /^[13][a-km-zA-HJ-NP-Z1-9]{25,34}$/;
+const RE_BECH32_BTC = /^(bc1|tb1|bcrt1)[ac-hj-np-z02-9]{11,71}$/i;
+
 export function looksLikeBtcAddress(addr: string): boolean {
-  if (!addr || addr.length < 26 || addr.length > 90) return false;
-  if (/^[13][a-km-zA-HJ-NP-Z1-9]{25,34}$/.test(addr)) return true;
-  if (/^(bc1|tb1|bcrt1)[ac-hj-np-z02-9]{11,71}$/i.test(addr)) return true;
+  const len = addr.length;
+  if (len < 26 || len > 90) return false;
+  const first = addr.charCodeAt(0);
+  // Quick first-char check ('1'=49, '3'=51, 'b'=98, 'B'=66, 't'=116, 'T'=84)
+  if (first === 49 || first === 51) return RE_BASE58_BTC.test(addr);
+  if (first === 98 || first === 66 || first === 116 || first === 84) {
+    return RE_BECH32_BTC.test(addr);
+  }
   return false;
 }
 
@@ -1270,17 +1278,63 @@ export function delimiterLabel(d: DelimiterKind): string {
   }
 }
 
-export function parseAddressList(raw: string): string[] {
-  const tokens = raw.split(/[\s,;]+/).map((t) => stripQuotes(t.trim())).filter(Boolean);
+export interface ExtractedAddresses {
+  addresses: string[];
+  totalTokens: number;
+  skippedTokens: number;
+}
+
+/**
+ * Fast character-scan tokenizer avoiding massive intermediate arrays when pasting
+ * or importing 500k+ token CSV files.
+ */
+export function extractAddresses(raw: string, btcOnly: boolean): ExtractedAddresses {
   const seen = new Set<string>();
-  const unique: string[] = [];
-  for (const token of tokens) {
+  const addresses: string[] = [];
+  let totalTokens = 0;
+  let skippedTokens = 0;
+
+  const len = raw.length;
+  let i = 0;
+  while (i < len) {
+    // Skip delimiters: whitespace, comma, semicolon
+    while (i < len) {
+      const c = raw.charCodeAt(i);
+      if (c > 32 && c !== 44 && c !== 59) break;
+      i++;
+    }
+    if (i >= len) break;
+
+    const start = i;
+    while (i < len) {
+      const c = raw.charCodeAt(i);
+      if (c <= 32 || c === 44 || c === 59) break;
+      i++;
+    }
+
+    let token = raw.slice(start, i);
+    const tlen = token.length;
+    if (tlen >= 2 && token.charCodeAt(0) === 34 && token.charCodeAt(tlen - 1) === 34) {
+      token = token.slice(1, tlen - 1).trim();
+    }
+    if (!token) continue;
+
+    totalTokens++;
+    if (btcOnly && !looksLikeBtcAddress(token)) {
+      skippedTokens++;
+      continue;
+    }
     if (!seen.has(token)) {
       seen.add(token);
-      unique.push(token);
+      addresses.push(token);
     }
   }
-  return unique;
+
+  return { addresses, totalTokens, skippedTokens };
+}
+
+export function parseAddressList(raw: string): string[] {
+  return extractAddresses(raw, false).addresses;
 }
 
 function csvEscape(value: string): string {

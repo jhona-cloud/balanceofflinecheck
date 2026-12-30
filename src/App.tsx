@@ -7,20 +7,24 @@ import { TopAddressesCard } from './components/TopAddressesCard';
 import { HistoryCard } from './components/HistoryCard';
 import {
   type BatchCheckpoint,
+  type BatchHit,
   type CheckpointMeta,
   type PersistedFileHandle,
   clearAllCheckpoints,
+  clearBatchCheckpoint,
   clearLedgerChunksAndMeta,
   deserializeHistory,
   hasSourceFile,
   hydrateIndexFromChunks,
   loadBatchCheckpoint,
+  loadBatchQueue,
   loadCheckpointMeta,
   loadFileHandle,
   loadSessionSnapshot,
   loadSourceFile,
   resolveFileFromHandle,
-  saveBatchCheckpoint,
+  saveBatchProgress,
+  saveBatchStart,
   saveCheckpointChunkAndMeta,
   saveFileHandle,
   saveSessionSnapshot,
@@ -38,10 +42,14 @@ import {
   type ResumeState,
   type UnitPreference,
   loadLedgerFile,
+  looksLikeBtcAddress,
 } from './lib/ledger';
 
 const MAX_HISTORY = 12;
-const BATCH_CHUNK_SIZE = 500;
+const BATCH_SLICE_MS = 20;
+const BATCH_UI_INTERVAL_MS = 120;
+const BATCH_CHECKPOINT_INTERVAL_MS = 1500;
+const BATCH_FAST_THRESHOLD = 5000;
 
 function snapshotToMeta(snap: CheckpointSnapshot, hasFileHandle: boolean): CheckpointMeta {
   const nextChunkCount =
@@ -118,6 +126,7 @@ export default function App() {
 
   const [batchCheckpoint, setBatchCheckpoint] = useState<BatchCheckpoint | null>(null);
   const [isBatchRunning, setIsBatchRunning] = useState(false);
+  const [batchRate, setBatchRate] = useState(0);
   const [isOffline, setIsOffline] = useState(
     typeof navigator !== 'undefined' ? !navigator.onLine : false
   );
@@ -125,6 +134,7 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
   const abortReasonRef = useRef<'pause' | 'stop' | 'unmount'>('pause');
   const batchAbortRef = useRef<'pause' | 'stop' | null>(null);
+  const batchQueueRef = useRef<string[] | null>(null);
   const fileHandleRef = useRef<PersistedFileHandle | null>(null);
   const activeFileRef = useRef<File | null>(null);
   const lookupAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -152,7 +162,8 @@ export default function App() {
     void saveSessionSnapshot({
       mode: s.mode,
       singleQuery: s.singleQuery,
-      batchQuery: s.batchQuery,
+      // Avoid re-writing huge multi-MB imported CSV strings on every minor state change
+      batchQuery: s.batchQuery.length <= 500_000 ? s.batchQuery : '',
       results: s.results && s.results.length <= 5000 ? s.results : s.results ? s.results.slice(0, 5000) : null,
       lastMode: s.lastMode,
       history: serializeHistory(s.history),
@@ -242,9 +253,23 @@ export default function App() {
           setHistory(deserializeHistory(session.history ?? []));
         }
 
-        if (savedBatch && savedBatch.status !== 'done' && savedBatch.cursor < savedBatch.addresses.length) {
-          setBatchCheckpoint({ ...savedBatch, status: 'paused' });
-          setResults(savedBatch.results);
+        if (
+          savedBatch &&
+          savedBatch.meta.status !== 'done' &&
+          savedBatch.meta.cursor < savedBatch.meta.total
+        ) {
+          if (savedBatch.legacyAddresses) {
+            batchQueueRef.current = savedBatch.legacyAddresses;
+            // Upgrade legacy O(N^2) checkpoint immediately into compact queue + hits format
+            await saveBatchStart(savedBatch.legacyAddresses, {
+              ...savedBatch.meta,
+              status: 'paused',
+            });
+          } else {
+            const q = await loadBatchQueue();
+            if (q) batchQueueRef.current = q;
+          }
+          setBatchCheckpoint({ ...savedBatch.meta, status: 'paused' });
           setLastMode('many');
         }
 
@@ -738,93 +763,196 @@ export default function App() {
       const res = [ledger.index.lookup(address)];
       setResults(res);
       setLastMode('single');
+      batchQueueRef.current = null;
       setBatchCheckpoint(null);
-      void saveBatchCheckpoint(null);
+      setBatchRate(0);
+      void clearBatchCheckpoint();
       recordHistory('single', [address], res);
     },
     [ledger, recordHistory]
   );
 
+  const materializeBatchResults = useCallback(
+    (addresses: string[], cursor: number, hits: BatchHit[]): LookupResult[] => {
+      const hitMap = new Map<number, BatchHit>();
+      for (let i = 0; i < hits.length; i++) {
+        hitMap.set(hits[i].idx, hits[i]);
+      }
+      const out: LookupResult[] = new Array(cursor);
+      for (let i = 0; i < cursor; i++) {
+        const hit = hitMap.get(i);
+        if (hit) {
+          out[i] = {
+            address: hit.address,
+            matchedAddress: hit.matchedAddress,
+            found: true,
+            sats: hit.sats,
+            isValidFormat: looksLikeBtcAddress(hit.address),
+          };
+        } else {
+          const addr = addresses[i];
+          out[i] = {
+            address: addr,
+            matchedAddress: null,
+            found: false,
+            sats: 0,
+            isValidFormat: looksLikeBtcAddress(addr),
+          };
+        }
+      }
+      return out;
+    },
+    []
+  );
+
   const runBatchCheck = useCallback(
-    async (addresses: string[], startCursor: number, existingResults: LookupResult[]) => {
+    async (
+      addresses: string[],
+      startCursor: number,
+      existingHits: BatchHit[],
+      existingTotalSats: bigint
+    ) => {
       if (!ledger) return;
 
       batchAbortRef.current = null;
+      batchQueueRef.current = addresses;
       setIsBatchRunning(true);
       setLastMode('many');
 
-      // Fast path for small batches (no progress flicker)
-      if (addresses.length <= BATCH_CHUNK_SIZE && startCursor === 0) {
-        const res = addresses.map((addr) => ledger.index.lookup(addr));
+      // Fast synchronous path for small/medium batches (typically < 15 ms)
+      if (addresses.length <= BATCH_FAST_THRESHOLD && startCursor === 0) {
+        const res = new Array<LookupResult>(addresses.length);
+        for (let i = 0; i < addresses.length; i++) {
+          res[i] = ledger.index.lookup(addresses[i]);
+        }
         setResults(res);
         setBatchCheckpoint(null);
+        setBatchRate(0);
         setIsBatchRunning(false);
-        void saveBatchCheckpoint(null);
+        batchQueueRef.current = null;
+        void clearBatchCheckpoint();
         recordHistory('many', addresses, res);
         return;
       }
 
-      const accumulated = existingResults.slice();
+      const hits: BatchHit[] = existingHits.slice();
       let cursor = startCursor;
-
-      while (cursor < addresses.length) {
-        if (batchAbortRef.current === 'stop') {
-          setIsBatchRunning(false);
-          setBatchCheckpoint(null);
-          void saveBatchCheckpoint(null);
-          batchAbortRef.current = null;
-          return;
+      let totalSats = existingTotalSats;
+      let chunkSats = 0;
+      const flushChunkSats = () => {
+        if (chunkSats > 0) {
+          totalSats += BigInt(chunkSats);
+          chunkSats = 0;
         }
-        if (batchAbortRef.current === 'pause') {
-          const paused: BatchCheckpoint = {
-            status: 'paused',
-            addresses,
-            cursor,
-            results: accumulated,
-            updatedAt: Date.now(),
-          };
-          setResults(accumulated);
-          setBatchCheckpoint(paused);
-          setIsBatchRunning(false);
-          await saveBatchCheckpoint(paused);
-          batchAbortRef.current = null;
-          return;
-        }
+      };
 
-        const end = Math.min(addresses.length, cursor + BATCH_CHUNK_SIZE);
-        for (let i = cursor; i < end; i++) {
-          accumulated.push(ledger.index.lookup(addresses[i]));
-        }
-        cursor = end;
-
-        const progressSnap: BatchCheckpoint = {
-          status: cursor < addresses.length ? 'running' : 'done',
-          addresses,
+      const makeMeta = (status: 'running' | 'paused' | 'done'): BatchCheckpoint => {
+        flushChunkSats();
+        return {
+          status,
+          total: addresses.length,
           cursor,
-          results: accumulated,
+          foundCount: hits.length,
+          totalSats: totalSats.toString(),
+          hits: hits.slice(),
           updatedAt: Date.now(),
         };
+      };
 
-        setResults(accumulated.slice());
-        setBatchCheckpoint(cursor < addresses.length ? progressSnap : null);
+      if (startCursor === 0) {
+        const startMeta = makeMeta('running');
+        setBatchCheckpoint(startMeta);
+        void saveBatchStart(addresses, startMeta);
+      } else {
+        setBatchCheckpoint(makeMeta('running'));
+      }
 
-        if (cursor < addresses.length) {
-          await saveBatchCheckpoint(progressSnap);
+      const startedAt = performance.now();
+      let lastUiUpdate = startedAt;
+      let lastCheckpointAt = startedAt;
+      const index = ledger.index;
+      const total = addresses.length;
+
+      while (cursor < total) {
+        const abortReason = batchAbortRef.current;
+        if (abortReason === 'stop') {
+          setIsBatchRunning(false);
+          setBatchCheckpoint(null);
+          setBatchRate(0);
+          batchQueueRef.current = null;
+          batchAbortRef.current = null;
+          void clearBatchCheckpoint();
+          return;
+        }
+        if (abortReason === 'pause') {
+          const pausedMeta = makeMeta('paused');
+          setResults(materializeBatchResults(addresses, cursor, hits));
+          setBatchCheckpoint(pausedMeta);
+          setBatchRate(0);
+          setIsBatchRunning(false);
+          batchAbortRef.current = null;
+          await saveBatchProgress(pausedMeta);
+          return;
+        }
+
+        // Time-boxed tight lookup loop (10,000–40,000+ lookups per frame!)
+        const sliceStart = performance.now();
+        do {
+          const innerEnd = Math.min(total, cursor + 2000);
+          for (let i = cursor; i < innerEnd; i++) {
+            const addr = addresses[i];
+            const res = index.lookup(addr);
+            if (res.found) {
+              hits.push({
+                idx: i,
+                address: res.address,
+                matchedAddress: res.matchedAddress,
+                sats: res.sats,
+              });
+              chunkSats += res.sats;
+              if (chunkSats >= 1e15) {
+                totalSats += BigInt(chunkSats);
+                chunkSats = 0;
+              }
+            }
+          }
+          cursor = innerEnd;
+        } while (cursor < total && performance.now() - sliceStart < BATCH_SLICE_MS);
+
+        const now = performance.now();
+        if (now - lastUiUpdate >= BATCH_UI_INTERVAL_MS || cursor >= total) {
+          lastUiUpdate = now;
+          const elapsedSec = Math.max(0.001, (now - startedAt) / 1000);
+          setBatchRate(Math.round((cursor - startCursor) / elapsedSec));
+          setBatchCheckpoint(makeMeta(cursor < total ? 'running' : 'done'));
+        }
+
+        if (cursor < total && now - lastCheckpointAt >= BATCH_CHECKPOINT_INTERVAL_MS) {
+          lastCheckpointAt = now;
+          void saveBatchProgress(makeMeta('running'));
+        }
+
+        if (cursor < total) {
           await new Promise((r) => setTimeout(r, 0));
         }
       }
 
+      flushChunkSats();
+      const finalResults = materializeBatchResults(addresses, total, hits);
+      setResults(finalResults);
       setIsBatchRunning(false);
       setBatchCheckpoint(null);
-      await saveBatchCheckpoint(null);
-      recordHistory('many', addresses, accumulated);
+      setBatchRate(0);
+      batchQueueRef.current = null;
+      void clearBatchCheckpoint();
+      recordHistory('many', addresses.slice(0, 1000), finalResults);
     },
-    [ledger, recordHistory]
+    [ledger, materializeBatchResults, recordHistory]
   );
 
   const handleCheckMany = useCallback(
     (addresses: string[]) => {
-      void runBatchCheck(addresses, 0, []);
+      void runBatchCheck(addresses, 0, [], 0n);
     },
     [runBatchCheck]
   );
@@ -833,12 +961,22 @@ export default function App() {
     batchAbortRef.current = 'pause';
   }, []);
 
-  const handleResumeBatch = useCallback(() => {
+  const handleResumeBatch = useCallback(async () => {
     if (!batchCheckpoint) return;
+    let addresses = batchQueueRef.current;
+    if (!addresses) {
+      addresses = await loadBatchQueue();
+      if (addresses) batchQueueRef.current = addresses;
+    }
+    if (!addresses || addresses.length === 0) {
+      setLoadError('Batch queue was cleared. Please re-import your list to check.');
+      return;
+    }
     void runBatchCheck(
-      batchCheckpoint.addresses,
+      addresses,
       batchCheckpoint.cursor,
-      batchCheckpoint.results
+      batchCheckpoint.hits,
+      BigInt(batchCheckpoint.totalSats || '0')
     );
   }, [batchCheckpoint, runBatchCheck]);
 
@@ -846,8 +984,10 @@ export default function App() {
     if (isBatchRunning) {
       batchAbortRef.current = 'stop';
     } else {
+      batchQueueRef.current = null;
       setBatchCheckpoint(null);
-      void saveBatchCheckpoint(null);
+      setBatchRate(0);
+      void clearBatchCheckpoint();
     }
   }, [isBatchRunning]);
 
@@ -859,8 +999,10 @@ export default function App() {
         const res = [ledger.index.lookup(address)];
         setResults(res);
         setLastMode('single');
+        batchQueueRef.current = null;
         setBatchCheckpoint(null);
-        void saveBatchCheckpoint(null);
+        setBatchRate(0);
+        void clearBatchCheckpoint();
         recordHistory('single', [address], res);
       }
       lookupAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -878,11 +1020,13 @@ export default function App() {
         const res = [ledger.index.lookup(addr)];
         setResults(res);
         setLastMode('single');
+        batchQueueRef.current = null;
         setBatchCheckpoint(null);
-        void saveBatchCheckpoint(null);
+        setBatchRate(0);
+        void clearBatchCheckpoint();
       } else {
         setBatchQuery(entry.addresses.join('\n'));
-        void runBatchCheck(entry.addresses, 0, []);
+        void runBatchCheck(entry.addresses, 0, [], 0n);
       }
       lookupAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     },
@@ -976,16 +1120,21 @@ export default function App() {
             lastMode={lastMode}
             batchCheckpoint={batchCheckpoint}
             isBatchRunning={isBatchRunning}
+            batchRate={batchRate}
             onCheckSingle={handleCheckSingle}
             onCheckMany={handleCheckMany}
             onPauseBatch={handlePauseBatch}
-            onResumeBatch={handleResumeBatch}
+            onResumeBatch={() => {
+              void handleResumeBatch();
+            }}
             onStopBatch={handleStopBatch}
             onClearResults={() => {
               setResults(null);
               setLastMode(null);
+              batchQueueRef.current = null;
               setBatchCheckpoint(null);
-              void saveBatchCheckpoint(null);
+              setBatchRate(0);
+              void clearBatchCheckpoint();
             }}
           />
         </div>
