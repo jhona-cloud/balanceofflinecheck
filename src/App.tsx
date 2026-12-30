@@ -45,7 +45,7 @@ const BATCH_CHUNK_SIZE = 500;
 
 function snapshotToMeta(snap: CheckpointSnapshot, hasFileHandle: boolean): CheckpointMeta {
   const nextChunkCount =
-    snap.deltaSerialized.length > 0 ? snap.chunkIndex + 1 : snap.chunkIndex;
+    snap.deltaChunk && snap.deltaChunk.count > 0 ? snap.chunkIndex + 1 : snap.chunkIndex;
   return {
     status: snap.status,
     fileName: snap.fileName,
@@ -325,7 +325,7 @@ export default function App() {
   const persistCheckpointSnapshot = useCallback(
     async (snap: CheckpointSnapshot) => {
       const meta = snapshotToMeta(snap, Boolean(fileHandleRef.current));
-      return saveCheckpointChunkAndMeta(snap.chunkIndex, snap.deltaSerialized, meta);
+      return saveCheckpointChunkAndMeta(snap.chunkIndex, snap.deltaChunk, meta);
     },
     []
   );

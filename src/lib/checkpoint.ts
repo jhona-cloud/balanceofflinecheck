@@ -1,5 +1,6 @@
 import type {
   BalanceUnit,
+  BinaryCheckpointChunk,
   DelimiterKind,
   HistoryEntry,
   LookupResult,
@@ -339,15 +340,15 @@ export async function loadCheckpointMeta(): Promise<CheckpointMeta | null> {
 
 export async function saveCheckpointChunkAndMeta(
   chunkIndex: number,
-  serializedDelta: string,
+  deltaChunk: BinaryCheckpointChunk | null,
   meta: CheckpointMeta
 ): Promise<{ ok: boolean; quotaExceeded: boolean }> {
   try {
     const db = await openDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction([STORE_CHUNKS, STORE_META], 'readwrite');
-      if (serializedDelta.length > 0) {
-        tx.objectStore(STORE_CHUNKS).put(serializedDelta, chunkIndex);
+      if (deltaChunk && deltaChunk.count > 0) {
+        tx.objectStore(STORE_CHUNKS).put(deltaChunk, chunkIndex);
       }
       tx.objectStore(STORE_META).put(meta, KEY_ACTIVE_META);
       tx.oncomplete = () => resolve();
@@ -406,6 +407,7 @@ export async function hydrateIndexFromChunks(
   const db = await openDb();
   const index = new ShardedBalanceIndex();
   let totalSats = 0n;
+  let chunkSats = 0;
   let lastYield = performance.now();
 
   for (let c = 0; c < chunkCount; c++) {
@@ -414,14 +416,32 @@ export async function hydrateIndexFromChunks(
       throw new DOMException('Cancelled', 'AbortError');
     }
 
-    const chunk = await new Promise<string | undefined>((resolve, reject) => {
+    const chunk = await new Promise<BinaryCheckpointChunk | string | undefined>((resolve, reject) => {
       const tx = db.transaction(STORE_CHUNKS, 'readonly');
       const req = tx.objectStore(STORE_CHUNKS).get(c);
-      req.onsuccess = () => resolve(req.result as string | undefined);
+      req.onsuccess = () =>
+        resolve(req.result as BinaryCheckpointChunk | string | undefined);
       req.onerror = () => reject(req.error);
     });
 
-    if (chunk) {
+    if (chunk && typeof chunk === 'object' && 'kind' in chunk && chunk.kind === 'bin') {
+      const n = chunk.count;
+      const h0 = chunk.h0;
+      const h1 = chunk.h1;
+      const h2 = chunk.h2;
+      const h3 = chunk.h3;
+      const vals = chunk.vals;
+      for (let i = 0; i < n; i++) {
+        const s = vals[i];
+        index.addHashed(h0[i], h1[i], h2[i], h3[i], s);
+        chunkSats += s;
+        if (chunkSats >= 1e15) {
+          totalSats += BigInt(chunkSats);
+          chunkSats = 0;
+        }
+      }
+    } else if (typeof chunk === 'string' && chunk.length > 0) {
+      // Backward compatibility for legacy text chunks saved before binary format
       let lineStart = 0;
       const len = chunk.length;
       for (let i = 0; i < len; i++) {
@@ -433,7 +453,11 @@ export async function hydrateIndexFromChunks(
               const sats = Number(chunk.slice(tab + 1, i));
               if (addr && Number.isSafeInteger(sats) && sats >= 0) {
                 index.add(addr, sats);
-                totalSats += BigInt(sats);
+                chunkSats += sats;
+                if (chunkSats >= 1e15) {
+                  totalSats += BigInt(chunkSats);
+                  chunkSats = 0;
+                }
               }
             }
           }
@@ -447,7 +471,11 @@ export async function hydrateIndexFromChunks(
           const sats = Number(chunk.slice(tab + 1));
           if (addr && Number.isSafeInteger(sats) && sats >= 0) {
             index.add(addr, sats);
-            totalSats += BigInt(sats);
+            chunkSats += sats;
+            if (chunkSats >= 1e15) {
+              totalSats += BigInt(chunkSats);
+              chunkSats = 0;
+            }
           }
         }
       }
@@ -460,6 +488,10 @@ export async function hydrateIndexFromChunks(
       lastYield = now;
       await yieldToMain();
     }
+  }
+
+  if (chunkSats > 0) {
+    totalSats += BigInt(chunkSats);
   }
 
   return { index, totalSats };
