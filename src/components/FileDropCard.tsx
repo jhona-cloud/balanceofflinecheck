@@ -59,42 +59,48 @@ export function FileDropCard({
 }: FileDropCardProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const resumeInputRef = useRef<HTMLInputElement | null>(null);
+  const pickerDisabledRef = useRef(false);
   const [isDragging, setIsDragging] = useState(false);
 
   const isLoading = progress !== null;
   const isHydrating = progress?.phase === 'hydrating';
 
-  const openPicker = async () => {
+  const openPicker = () => {
     if (isLoading) return;
-    if (canUseFilePicker()) {
-      try {
-        const picked = await pickBalanceFileWithHandle();
-        if (picked) {
-          onSelectFile(picked.file, picked.handle);
-        }
-        return;
-      } catch {
-        // Fall back to standard input element
-      }
+    if (!pickerDisabledRef.current && canUseFilePicker()) {
+      void pickBalanceFileWithHandle()
+        .then((picked) => {
+          if (picked) {
+            onSelectFile(picked.file, picked.handle);
+          }
+        })
+        .catch(() => {
+          // Remember failure (e.g. iframe policy) and use native file input immediately on next click
+          pickerDisabledRef.current = true;
+          inputRef.current?.click();
+        });
+      return;
     }
     inputRef.current?.click();
   };
 
-  const openResumePicker = async () => {
+  const openResumePicker = () => {
     if (hasSavedHandle) {
       onResumeFromCheckpoint();
       return;
     }
-    if (canUseFilePicker()) {
-      try {
-        const picked = await pickBalanceFileWithHandle();
-        if (picked) {
-          onResumeWithFile(picked.file, picked.handle);
-        }
-        return;
-      } catch {
-        // Fall back to standard input element
-      }
+    if (!pickerDisabledRef.current && canUseFilePicker()) {
+      void pickBalanceFileWithHandle()
+        .then((picked) => {
+          if (picked) {
+            onResumeWithFile(picked.file, picked.handle);
+          }
+        })
+        .catch(() => {
+          pickerDisabledRef.current = true;
+          resumeInputRef.current?.click();
+        });
+      return;
     }
     resumeInputRef.current?.click();
   };
@@ -205,16 +211,16 @@ export function FileDropCard({
         <input
           ref={inputRef}
           type="file"
-          accept=".gz,.csv,.tsv,.txt,application/gzip,text/csv,text/tab-separated-values,text/plain"
-          className="hidden"
+          className="sr-only"
+          tabIndex={-1}
           onChange={handleInputChange}
           aria-label="Select balance file"
         />
         <input
           ref={resumeInputRef}
           type="file"
-          accept=".gz,.csv,.tsv,.txt,application/gzip,text/csv,text/tab-separated-values,text/plain"
-          className="hidden"
+          className="sr-only"
+          tabIndex={-1}
           onChange={handleResumeInputChange}
           aria-label="Select same file to resume from checkpoint"
         />

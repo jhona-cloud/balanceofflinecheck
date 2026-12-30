@@ -101,7 +101,14 @@ interface PickerWindow extends Window {
 }
 
 export function canUseFilePicker(): boolean {
-  return typeof window !== 'undefined' && typeof (window as PickerWindow).showOpenFilePicker === 'function';
+  if (typeof window === 'undefined') return false;
+  if (!window.isSecureContext) return false;
+  try {
+    if (window.self !== window.top) return false;
+  } catch {
+    return false;
+  }
+  return typeof (window as PickerWindow).showOpenFilePicker === 'function';
 }
 
 export async function pickBalanceFileWithHandle(): Promise<{
@@ -113,11 +120,14 @@ export async function pickBalanceFileWithHandle(): Promise<{
   try {
     const handles = await win.showOpenFilePicker({
       multiple: false,
+      excludeAcceptAllOption: false,
       types: [
         {
           description: 'Bitcoin balance dumps (gzip, csv, tsv, txt)',
           accept: {
-            'application/gzip': ['.gz'],
+            'application/gzip': ['.gz', '.gzip'],
+            'application/x-gzip': ['.gz', '.gzip'],
+            'application/octet-stream': ['.gz', '.gzip'],
             'text/csv': ['.csv'],
             'text/tab-separated-values': ['.tsv'],
             'text/plain': ['.txt'],
