@@ -19,6 +19,7 @@ const KEY_ACTIVE_META = 'active';
 const KEY_SESSION = 'session';
 const KEY_FILE_HANDLE = 'fileHandle';
 const KEY_SOURCE_FILE = 'sourceFile';
+const KEY_ACTIVE_OPFS_BIN = 'activeOpfsBin';
 const KEY_BATCH = 'active';
 const KEY_BATCH_QUEUE = 'queue';
 const MAX_CACHED_SOURCE_BYTES = 500 * 1024 * 1024;
@@ -144,11 +145,11 @@ export async function pickBalanceFileWithHandle(): Promise<{
       excludeAcceptAllOption: false,
       types: [
         {
-          description: 'Bitcoin balance dumps (gzip, csv, tsv, txt)',
+          description: 'Bitcoin balance dumps & binary indexes (bin, gz, csv, tsv, txt)',
           accept: {
+            'application/octet-stream': ['.bin', '.gz', '.gzip'],
             'application/gzip': ['.gz', '.gzip'],
             'application/x-gzip': ['.gz', '.gzip'],
-            'application/octet-stream': ['.gz', '.gzip'],
             'text/csv': ['.csv'],
             'text/tab-separated-values': ['.tsv'],
             'text/plain': ['.txt'],
@@ -324,6 +325,40 @@ export async function hasSourceFile(): Promise<boolean> {
   }
 }
 
+export async function saveActiveOpfsBin(name: string | null): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readwrite');
+      const store = tx.objectStore(STORE_META);
+      if (name) {
+        store.put(name, KEY_ACTIVE_OPFS_BIN);
+      } else {
+        store.delete(KEY_ACTIVE_OPFS_BIN);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Best effort
+  }
+}
+
+export async function loadActiveOpfsBin(): Promise<string | null> {
+  try {
+    const db = await openDb();
+    return await new Promise<string | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readonly');
+      const req = tx.objectStore(STORE_META).get(KEY_ACTIVE_OPFS_BIN);
+      req.onsuccess = () =>
+        resolve(typeof req.result === 'string' ? req.result : null);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return null;
+  }
+}
+
 export async function saveCheckpointMeta(
   meta: CheckpointMeta
 ): Promise<{ ok: boolean; quotaExceeded: boolean }> {
@@ -389,6 +424,7 @@ export async function clearLedgerChunksAndMeta(): Promise<void> {
       metaStore.delete(KEY_ACTIVE_META);
       metaStore.delete(KEY_FILE_HANDLE);
       metaStore.delete(KEY_SOURCE_FILE);
+      metaStore.delete(KEY_ACTIVE_OPFS_BIN);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });

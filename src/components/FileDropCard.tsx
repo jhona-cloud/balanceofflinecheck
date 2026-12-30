@@ -6,6 +6,7 @@ import {
   FileArchive,
   FileText,
   FolderOpen,
+  HardDrive,
   Loader2,
   Pause,
   Play,
@@ -169,11 +170,11 @@ export function FileDropCard({
             Your balance file
           </h2>
           <p className="mt-0.5 text-[11.5px] text-muted">
-            address,balance pairs · gzip · csv · tsv · txt
+            direct .bin index or address,balance pairs · bin · gzip · csv · tsv · txt
           </p>
         </div>
 
-        {stats && !isLoading && !pausedCheckpoint && (
+        {stats && !stats.isBinIndex && !isLoading && !pausedCheckpoint && (
           <div
             className="inline-flex rounded-[9px] border border-line bg-surface-seg p-0.5"
             role="group"
@@ -388,7 +389,9 @@ export function FileDropCard({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-3">
                 <span className="grid h-9 w-9 shrink-0 place-items-center rounded-[9px] bg-accent text-primary">
-                  {stats.isGzip ? (
+                  {stats.isBinIndex ? (
+                    <HardDrive className="h-[17px] w-[17px]" aria-hidden="true" />
+                  ) : stats.isGzip ? (
                     <FileArchive className="h-[17px] w-[17px]" aria-hidden="true" />
                   ) : (
                     <FileText className="h-[17px] w-[17px]" aria-hidden="true" />
@@ -400,26 +403,39 @@ export function FileDropCard({
                   </p>
                   <p className="mt-0.5 font-mono-num text-[11.5px] text-muted">
                     <span>{formatBytes(stats.fileSize)}</span>
-                    {stats.isGzip && (
+                    {stats.isBinIndex ? (
                       <>
                         <span aria-hidden="true"> · </span>
-                        <span>{formatBytes(stats.uncompressedBytes)} unpacked</span>
+                        <span>binary index</span>
+                        <span aria-hidden="true"> · </span>
+                        <span>direct disk lookup</span>
+                        <span aria-hidden="true"> · </span>
+                        <span>opened in {formatDuration(stats.elapsedMs)}</span>
                       </>
-                    )}
-                    <span aria-hidden="true"> · </span>
-                    <span>
-                      {stats.isGzip
-                        ? `gzip ${delimiterLabel(stats.delimiter).toLowerCase()}`
-                        : delimiterLabel(stats.delimiter)}
-                    </span>
-                    <span aria-hidden="true"> · </span>
-                    <span>{stats.activeUnit}</span>
-                    <span aria-hidden="true"> · </span>
-                    <span>indexed in {formatDuration(stats.elapsedMs)}</span>
-                    {!storageFull && (
+                    ) : (
                       <>
+                        {stats.isGzip && (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            <span>{formatBytes(stats.uncompressedBytes)} unpacked</span>
+                          </>
+                        )}
                         <span aria-hidden="true"> · </span>
-                        <span className="text-ok">saved locally</span>
+                        <span>
+                          {stats.isGzip
+                            ? `gzip ${delimiterLabel(stats.delimiter).toLowerCase()}`
+                            : delimiterLabel(stats.delimiter)}
+                        </span>
+                        <span aria-hidden="true"> · </span>
+                        <span>{stats.activeUnit}</span>
+                        <span aria-hidden="true"> · </span>
+                        <span>indexed in {formatDuration(stats.elapsedMs)}</span>
+                        {!storageFull && (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            <span className="text-ok">saved locally</span>
+                          </>
+                        )}
                       </>
                     )}
                   </p>
@@ -494,10 +510,10 @@ export function FileDropCard({
           >
             <ArrowUpFromLine className="h-5 w-5 text-primary" aria-hidden="true" />
             <p className="m-0 mt-1 text-[13.5px] text-ink">
-              <strong className="font-semibold">Choose your .gz file</strong> or drop it here
+              <strong className="font-semibold">Choose your .bin or .gz file</strong> or drop it here
             </p>
             <p className="m-0 text-[11.5px] text-muted">
-              address,balance pairs · gzip, csv, tsv or txt · auto-saves checkpoints locally
+              instant .bin index lookup, or raw gzip / csv / tsv / txt · runs 100% offline
             </p>
             <button
               type="button"

@@ -23,6 +23,7 @@ export interface LedgerStats {
   lastModified: number;
   uncompressedBytes: number;
   isGzip: boolean;
+  isBinIndex?: boolean;
   delimiter: DelimiterKind;
   detectedUnit: BalanceUnit;
   activeUnit: BalanceUnit;
@@ -479,7 +480,7 @@ function stripQuotes(s: string): string {
   return trimmed;
 }
 
-function splitPair(line: string, delimiter: DelimiterKind): [string, string] | null {
+export function splitPair(line: string, delimiter: DelimiterKind): [string, string] | null {
   const len = line.length;
   if (len === 0) return null;
 
@@ -534,7 +535,7 @@ function splitPair(line: string, delimiter: DelimiterKind): [string, string] | n
   return [first, second];
 }
 
-function isHeaderRow(col1: string, col2: string): boolean {
+export function isHeaderRow(col1: string, col2: string): boolean {
   const a = col1.toLowerCase();
   const b = col2.toLowerCase();
   if (
@@ -556,7 +557,7 @@ function isHeaderRow(col1: string, col2: string): boolean {
   return false;
 }
 
-function headerImpliesUnit(col2: string): BalanceUnit | null {
+export function headerImpliesUnit(col2: string): BalanceUnit | null {
   const b = col2.toLowerCase();
   if (b.includes('btc')) return 'btc';
   if (b.includes('sat')) return 'sats';
@@ -631,7 +632,7 @@ export function parseAmountToSats(raw: string, unit: BalanceUnit): number | null
   return Number(total);
 }
 
-function detectUnitFromSamples(
+export function detectUnitFromSamples(
   samples: Array<[string, string]>,
   headerUnit: BalanceUnit | null
 ): BalanceUnit {
@@ -644,7 +645,7 @@ function detectUnitFromSamples(
   return 'sats';
 }
 
-function updateTop(top: TopAddress[], address: string, sats: number): void {
+export function updateTop(top: TopAddress[], address: string, sats: number): void {
   if (sats <= 0) return;
   if (top.length === TOP_LIMIT && sats <= top[TOP_LIMIT - 1].sats) {
     const existingIdx = top.findIndex((t) => t.address === address);

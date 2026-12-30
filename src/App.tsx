@@ -5,6 +5,13 @@ import { StatsStrip } from './components/StatsStrip';
 import { LookupCard, type LookupMode } from './components/LookupCard';
 import { TopAddressesCard } from './components/TopAddressesCard';
 import { HistoryCard } from './components/HistoryCard';
+import { ConverterTab } from './components/ConverterTab';
+import { openOpfsIndexFile } from './lib/binConverter';
+import {
+  DiskBalanceIndex,
+  isBinIndexFile,
+  openBinIndexFile,
+} from './lib/binIndex';
 import {
   type BatchCheckpoint,
   type BatchHit,
@@ -16,6 +23,7 @@ import {
   deserializeHistory,
   hasSourceFile,
   hydrateIndexFromChunks,
+  loadActiveOpfsBin,
   loadBatchCheckpoint,
   loadBatchQueue,
   loadCheckpointMeta,
@@ -23,6 +31,7 @@ import {
   loadSessionSnapshot,
   loadSourceFile,
   resolveFileFromHandle,
+  saveActiveOpfsBin,
   saveBatchProgress,
   saveBatchStart,
   saveCheckpointChunkAndMeta,
@@ -35,21 +44,32 @@ import {
   type BalanceUnit,
   type CheckpointSnapshot,
   type HistoryEntry,
+  type LedgerStats,
   LoadAbortedError,
   type LoadProgress,
-  type LoadedLedger,
   type LookupResult,
   type ResumeState,
+  ShardedBalanceIndex,
   type UnitPreference,
   loadLedgerFile,
   looksLikeBtcAddress,
 } from './lib/ledger';
+
+type AppTab = 'checker' | 'converter';
+
+interface ActiveLedger {
+  file: File | null;
+  index: ShardedBalanceIndex | DiskBalanceIndex;
+  stats: LedgerStats;
+  opfsName?: string | null;
+}
 
 const MAX_HISTORY = 12;
 const BATCH_SLICE_MS = 20;
 const BATCH_UI_INTERVAL_MS = 120;
 const BATCH_CHECKPOINT_INTERVAL_MS = 1500;
 const BATCH_FAST_THRESHOLD = 5000;
+const DISK_BATCH_CHUNK = 4000;
 
 function snapshotToMeta(snap: CheckpointSnapshot, hasFileHandle: boolean): CheckpointMeta {
   const nextChunkCount =
@@ -108,7 +128,8 @@ function metaToStats(meta: CheckpointMeta, totalSatsOverride?: bigint) {
 }
 
 export default function App() {
-  const [ledger, setLedger] = useState<LoadedLedger | null>(null);
+  const [activeTab, setActiveTab] = useState<AppTab>('checker');
+  const [ledger, setLedger] = useState<ActiveLedger | null>(null);
   const [pausedCheckpoint, setPausedCheckpoint] = useState<CheckpointMeta | null>(null);
   const [hasSavedHandle, setHasSavedHandle] = useState(false);
   const [hasSavedSource, setHasSavedSource] = useState(false);
@@ -226,13 +247,15 @@ export default function App() {
 
     const restore = async () => {
       try {
-        const [session, meta, savedBatch, savedHandle, cachedSourceExists] = await Promise.all([
-          loadSessionSnapshot(),
-          loadCheckpointMeta(),
-          loadBatchCheckpoint(),
-          loadFileHandle(),
-          hasSourceFile(),
-        ]);
+        const [session, meta, savedBatch, savedHandle, cachedSourceExists, savedOpfsBin] =
+          await Promise.all([
+            loadSessionSnapshot(),
+            loadCheckpointMeta(),
+            loadBatchCheckpoint(),
+            loadFileHandle(),
+            hasSourceFile(),
+            loadActiveOpfsBin(),
+          ]);
 
         if (cancelled) return;
 
@@ -271,6 +294,26 @@ export default function App() {
           }
           setBatchCheckpoint({ ...savedBatch.meta, status: 'paused' });
           setLastMode('many');
+        }
+
+        if (savedOpfsBin) {
+          const binFile = await openOpfsIndexFile(savedOpfsBin);
+          if (binFile && !cancelled) {
+            try {
+              const opened = await openBinIndexFile(binFile);
+              if (!cancelled) {
+                setLedger({ ...opened, opfsName: savedOpfsBin });
+                setPausedCheckpoint(null);
+                setProgress(null);
+                setPendingFileName(null);
+                return;
+              }
+            } catch {
+              await saveActiveOpfsBin(null);
+            }
+          } else if (!binFile) {
+            await saveActiveOpfsBin(null);
+          }
         }
 
         if (meta && meta.status === 'ready' && meta.chunkCount > 0) {
@@ -499,11 +542,81 @@ export default function App() {
     [persistCheckpointSnapshot]
   );
 
+  const openBinFileDirectly = useCallback(
+    async (
+      file: File,
+      options?: { opfsName?: string | null; handle?: PersistedFileHandle | null }
+    ) => {
+      if (abortRef.current) {
+        abortReasonRef.current = 'pause';
+        abortRef.current.abort();
+        abortRef.current = null;
+      }
+      setLoadError(null);
+      setPausedCheckpoint(null);
+      setPendingFileName(file.name);
+      setProgress({
+        phase: 'detecting',
+        bytesRead: 0,
+        totalBytes: file.size,
+        uncompressedBytes: file.size,
+        linesProcessed: 0,
+        addressCount: 0,
+        elapsedMs: 0,
+        savedChunks: 0,
+      });
+
+      try {
+        const opened = await openBinIndexFile(file);
+        await clearLedgerChunksAndMeta();
+        setStorageFull(false);
+        activeFileRef.current = file;
+        if (options?.opfsName) {
+          await saveActiveOpfsBin(options.opfsName);
+        } else {
+          await saveActiveOpfsBin(null);
+        }
+        if (options?.handle) {
+          fileHandleRef.current = options.handle;
+          setHasSavedHandle(true);
+          await saveFileHandle(options.handle);
+        } else {
+          fileHandleRef.current = null;
+          setHasSavedHandle(false);
+        }
+        setHasSavedSource(false);
+        setLedger({ ...opened, opfsName: options?.opfsName ?? null });
+        setProgress(null);
+        setPendingFileName(null);
+        setActiveTab('checker');
+      } catch (err) {
+        setProgress(null);
+        setPendingFileName(null);
+        setLoadError(err instanceof Error ? err.message : 'Unable to open .bin index.');
+      }
+    },
+    []
+  );
+
   const handleSelectFile = useCallback(
     (file: File, handle?: PersistedFileHandle | null) => {
-      void runLoad(file, 'auto', { handle: handle ?? null, clearExistingChunks: true });
+      void (async () => {
+        if (await isBinIndexFile(file)) {
+          await openBinFileDirectly(file, { handle: handle ?? null });
+          return;
+        }
+        await saveActiveOpfsBin(null);
+        await runLoad(file, 'auto', { handle: handle ?? null, clearExistingChunks: true });
+      })();
     },
-    [runLoad]
+    [openBinFileDirectly, runLoad]
+  );
+
+  const handleOpenBinFromConverter = useCallback(
+    (file: File, opfsName?: string | null) => {
+      void openBinFileDirectly(file, { opfsName: opfsName ?? null });
+    },
+    [openBinFileDirectly]
   );
 
   const handlePauseLoad = useCallback(() => {
@@ -701,7 +814,7 @@ export default function App() {
 
   const handleSwitchUnit = useCallback(
     async (unit: BalanceUnit) => {
-      if (!ledger || ledger.stats.activeUnit === unit) return;
+      if (!ledger || ledger.stats.isBinIndex || ledger.stats.activeUnit === unit) return;
       let fileObj = ledger.file;
       if (!fileObj && fileHandleRef.current) {
         fileObj = await resolveFileFromHandle(fileHandleRef.current, true);
@@ -760,14 +873,21 @@ export default function App() {
   const handleCheckSingle = useCallback(
     (address: string) => {
       if (!ledger) return;
-      const res = [ledger.index.lookup(address)];
-      setResults(res);
-      setLastMode('single');
-      batchQueueRef.current = null;
-      setBatchCheckpoint(null);
-      setBatchRate(0);
-      void clearBatchCheckpoint();
-      recordHistory('single', [address], res);
+      const run = async () => {
+        const one =
+          ledger.index instanceof DiskBalanceIndex
+            ? await ledger.index.lookupAsync(address)
+            : ledger.index.lookup(address);
+        const res = [one];
+        setResults(res);
+        setLastMode('single');
+        batchQueueRef.current = null;
+        setBatchCheckpoint(null);
+        setBatchRate(0);
+        void clearBatchCheckpoint();
+        recordHistory('single', [address], res);
+      };
+      void run();
     },
     [ledger, recordHistory]
   );
@@ -819,11 +939,14 @@ export default function App() {
       setIsBatchRunning(true);
       setLastMode('many');
 
-      // Fast synchronous path for small/medium batches (typically < 15 ms)
-      if (addresses.length <= BATCH_FAST_THRESHOLD && startCursor === 0) {
+      const isDisk = ledger.index instanceof DiskBalanceIndex;
+
+      // Fast synchronous path for small/medium RAM batches (typically < 15 ms)
+      if (!isDisk && addresses.length <= BATCH_FAST_THRESHOLD && startCursor === 0) {
+        const ramIndex = ledger.index as ShardedBalanceIndex;
         const res = new Array<LookupResult>(addresses.length);
         for (let i = 0; i < addresses.length; i++) {
-          res[i] = ledger.index.lookup(addresses[i]);
+          res[i] = ramIndex.lookup(addresses[i]);
         }
         setResults(res);
         setBatchCheckpoint(null);
@@ -895,29 +1018,55 @@ export default function App() {
           return;
         }
 
-        // Time-boxed tight lookup loop (10,000–40,000+ lookups per frame!)
-        const sliceStart = performance.now();
-        do {
-          const innerEnd = Math.min(total, cursor + 2000);
-          for (let i = cursor; i < innerEnd; i++) {
-            const addr = addresses[i];
-            const res = index.lookup(addr);
-            if (res.found) {
-              hits.push({
-                idx: i,
-                address: res.address,
-                matchedAddress: res.matchedAddress,
-                sats: res.sats,
-              });
-              chunkSats += res.sats;
-              if (chunkSats >= 1e15) {
-                totalSats += BigInt(chunkSats);
-                chunkSats = 0;
-              }
+        if (isDisk) {
+          const diskIndex = ledger.index as DiskBalanceIndex;
+          const innerEnd = Math.min(total, cursor + DISK_BATCH_CHUNK);
+          const foundHits = await diskIndex.lookupBatchSliceAsync(
+            addresses,
+            cursor,
+            innerEnd
+          );
+          for (let h = 0; h < foundHits.length; h++) {
+            const fh = foundHits[h];
+            hits.push({
+              idx: fh.idx,
+              address: fh.address,
+              matchedAddress: fh.matchedAddress,
+              sats: fh.sats,
+            });
+            chunkSats += fh.sats;
+            if (chunkSats >= 1e15) {
+              totalSats += BigInt(chunkSats);
+              chunkSats = 0;
             }
           }
           cursor = innerEnd;
-        } while (cursor < total && performance.now() - sliceStart < BATCH_SLICE_MS);
+        } else {
+          // Time-boxed tight lookup loop (10,000–40,000+ lookups per frame!)
+          const ramIndex = index as ShardedBalanceIndex;
+          const sliceStart = performance.now();
+          do {
+            const innerEnd = Math.min(total, cursor + 2000);
+            for (let i = cursor; i < innerEnd; i++) {
+              const addr = addresses[i];
+              const res = ramIndex.lookup(addr);
+              if (res.found) {
+                hits.push({
+                  idx: i,
+                  address: res.address,
+                  matchedAddress: res.matchedAddress,
+                  sats: res.sats,
+                });
+                chunkSats += res.sats;
+                if (chunkSats >= 1e15) {
+                  totalSats += BigInt(chunkSats);
+                  chunkSats = 0;
+                }
+              }
+            }
+            cursor = innerEnd;
+          } while (cursor < total && performance.now() - sliceStart < BATCH_SLICE_MS);
+        }
 
         const now = performance.now();
         if (now - lastUiUpdate >= BATCH_UI_INTERVAL_MS || cursor >= total) {
@@ -996,14 +1145,20 @@ export default function App() {
       setMode('single');
       setSingleQuery(address);
       if (ledger) {
-        const res = [ledger.index.lookup(address)];
-        setResults(res);
-        setLastMode('single');
-        batchQueueRef.current = null;
-        setBatchCheckpoint(null);
-        setBatchRate(0);
-        void clearBatchCheckpoint();
-        recordHistory('single', [address], res);
+        void (async () => {
+          const one =
+            ledger.index instanceof DiskBalanceIndex
+              ? await ledger.index.lookupAsync(address)
+              : ledger.index.lookup(address);
+          const res = [one];
+          setResults(res);
+          setLastMode('single');
+          batchQueueRef.current = null;
+          setBatchCheckpoint(null);
+          setBatchRate(0);
+          void clearBatchCheckpoint();
+          recordHistory('single', [address], res);
+        })();
       }
       lookupAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     },
@@ -1017,13 +1172,18 @@ export default function App() {
       if (entry.mode === 'single') {
         const addr = entry.addresses[0] ?? '';
         setSingleQuery(addr);
-        const res = [ledger.index.lookup(addr)];
-        setResults(res);
-        setLastMode('single');
-        batchQueueRef.current = null;
-        setBatchCheckpoint(null);
-        setBatchRate(0);
-        void clearBatchCheckpoint();
+        void (async () => {
+          const one =
+            ledger.index instanceof DiskBalanceIndex
+              ? await ledger.index.lookupAsync(addr)
+              : ledger.index.lookup(addr);
+          setResults([one]);
+          setLastMode('single');
+          batchQueueRef.current = null;
+          setBatchCheckpoint(null);
+          setBatchRate(0);
+          void clearBatchCheckpoint();
+        })();
       } else {
         setBatchQuery(entry.addresses.join('\n'));
         void runBatchCheck(entry.addresses, 0, [], 0n);
@@ -1064,98 +1224,157 @@ export default function App() {
       </header>
 
       <main className="mx-auto max-w-[1060px] px-5">
-        <h1
-          className="mt-8 mb-0 text-[clamp(27px,6vw,40px)] leading-[1.06] font-bold tracking-[-0.03em] text-ink"
-          style={{ textWrap: 'balance' }}
+        <div
+          className="mt-6 inline-flex rounded-[10px] border border-line bg-surface-seg p-0.5"
+          role="tablist"
+          aria-label="Workspace view"
         >
-          Your balances, checked{' '}
-          <em
-            className="font-normal italic text-primary"
-            style={{ fontFamily: 'var(--font-serif-accent)' }}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'checker'}
+            onClick={() => setActiveTab('checker')}
+            className={`cursor-pointer rounded-[8px] px-3.5 py-1.5 text-[12px] font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary ${
+              activeTab === 'checker'
+                ? 'bg-card text-ink shadow-[0_1px_2px_rgba(28,25,23,0.08)]'
+                : 'text-muted hover:text-ink'
+            }`}
           >
-            without a network.
-          </em>
-        </h1>
-        <p className="mt-3 mb-0 max-w-[54ch] text-[14.5px] text-muted">
-          Drop your gzipped address dump — it is decompressed and indexed right here in
-          the page. Progress saves to local checkpoints so reloads or disconnects can
-          resume unless you click Stop or Reset.
-        </p>
+            Check balances
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'converter'}
+            onClick={() => setActiveTab('converter')}
+            className={`cursor-pointer rounded-[8px] px-3.5 py-1.5 text-[12px] font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary ${
+              activeTab === 'converter'
+                ? 'bg-card text-ink shadow-[0_1px_2px_rgba(28,25,23,0.08)]'
+                : 'text-muted hover:text-ink'
+            }`}
+          >
+            Convert to .bin
+          </button>
+        </div>
 
-        <FileDropCard
-          stats={ledger?.stats ?? null}
-          pausedCheckpoint={pausedCheckpoint}
-          hasSavedHandle={hasSavedHandle || hasSavedSource}
-          progress={progress}
-          error={loadError}
-          pendingFileName={pendingFileName}
-          storageFull={storageFull}
-          onSelectFile={handleSelectFile}
-          onPauseLoad={handlePauseLoad}
-          onStopLoad={handleStopLoad}
-          onResumeFromCheckpoint={() => {
-            void handleResumeFromCheckpoint();
-          }}
-          onResumeWithFile={handleResumeWithFile}
-          onResetAll={handleResetAll}
-          onSwitchUnit={(unit) => {
-            void handleSwitchUnit(unit);
-          }}
-        />
+        <div className={activeTab === 'checker' ? '' : 'hidden'}>
+          <h1
+            className="mt-6 mb-0 text-[clamp(27px,6vw,40px)] leading-[1.06] font-bold tracking-[-0.03em] text-ink"
+            style={{ textWrap: 'balance' }}
+          >
+            Your balances, checked{' '}
+            <em
+              className="font-normal italic text-primary"
+              style={{ fontFamily: 'var(--font-serif-accent)' }}
+            >
+              without a network.
+            </em>
+          </h1>
+          <p className="mt-3 mb-0 max-w-[54ch] text-[14.5px] text-muted">
+            Open a converted <span className="font-mono-num text-ink">.bin</span> index for
+            instant low-RAM lookups, or drop a raw gzipped address dump directly. Progress
+            saves locally so reloads can resume unless you click Stop or Reset.
+          </p>
 
-        {ledger && !isLoading && <StatsStrip stats={ledger.stats} />}
-
-        <div ref={lookupAnchorRef}>
-          <LookupCard
-            ready={ledger !== null && !isLoading}
-            isLoading={isLoading}
-            addressCount={ledger?.stats.addressCount ?? 0}
-            mode={mode}
-            onModeChange={setMode}
-            singleQuery={singleQuery}
-            onSingleQueryChange={setSingleQuery}
-            batchQuery={batchQuery}
-            onBatchQueryChange={setBatchQuery}
-            results={results}
-            lastMode={lastMode}
-            batchCheckpoint={batchCheckpoint}
-            isBatchRunning={isBatchRunning}
-            batchRate={batchRate}
-            onCheckSingle={handleCheckSingle}
-            onCheckMany={handleCheckMany}
-            onPauseBatch={handlePauseBatch}
-            onResumeBatch={() => {
-              void handleResumeBatch();
+          <FileDropCard
+            stats={ledger?.stats ?? null}
+            pausedCheckpoint={pausedCheckpoint}
+            hasSavedHandle={hasSavedHandle || hasSavedSource}
+            progress={progress}
+            error={loadError}
+            pendingFileName={pendingFileName}
+            storageFull={storageFull}
+            onSelectFile={handleSelectFile}
+            onPauseLoad={handlePauseLoad}
+            onStopLoad={handleStopLoad}
+            onResumeFromCheckpoint={() => {
+              void handleResumeFromCheckpoint();
             }}
-            onStopBatch={handleStopBatch}
-            onClearResults={() => {
-              setResults(null);
-              setLastMode(null);
-              batchQueueRef.current = null;
-              setBatchCheckpoint(null);
-              setBatchRate(0);
-              void clearBatchCheckpoint();
+            onResumeWithFile={handleResumeWithFile}
+            onResetAll={handleResetAll}
+            onSwitchUnit={(unit) => {
+              void handleSwitchUnit(unit);
             }}
+          />
+
+          {ledger && !isLoading && <StatsStrip stats={ledger.stats} />}
+
+          <div ref={lookupAnchorRef}>
+            <LookupCard
+              ready={ledger !== null && !isLoading}
+              isLoading={isLoading}
+              addressCount={ledger?.stats.addressCount ?? 0}
+              mode={mode}
+              onModeChange={setMode}
+              singleQuery={singleQuery}
+              onSingleQueryChange={setSingleQuery}
+              batchQuery={batchQuery}
+              onBatchQueryChange={setBatchQuery}
+              results={results}
+              lastMode={lastMode}
+              batchCheckpoint={batchCheckpoint}
+              isBatchRunning={isBatchRunning}
+              batchRate={batchRate}
+              onCheckSingle={handleCheckSingle}
+              onCheckMany={handleCheckMany}
+              onPauseBatch={handlePauseBatch}
+              onResumeBatch={() => {
+                void handleResumeBatch();
+              }}
+              onStopBatch={handleStopBatch}
+              onClearResults={() => {
+                setResults(null);
+                setLastMode(null);
+                batchQueueRef.current = null;
+                setBatchCheckpoint(null);
+                setBatchRate(0);
+                void clearBatchCheckpoint();
+              }}
+            />
+          </div>
+
+          {ledger && !isLoading && (
+            <TopAddressesCard
+              topAddresses={ledger.stats.topAddresses}
+              totalSats={ledger.stats.totalSats}
+              onInspectAddress={handleInspectTopAddress}
+            />
+          )}
+
+          <HistoryCard
+            history={history}
+            onRerun={handleRerunHistory}
+            onClearHistory={() => setHistory([])}
           />
         </div>
 
-        {ledger && !isLoading && (
-          <TopAddressesCard
-            topAddresses={ledger.stats.topAddresses}
-            totalSats={ledger.stats.totalSats}
-            onInspectAddress={handleInspectTopAddress}
-          />
-        )}
+        <div className={activeTab === 'converter' ? '' : 'hidden'}>
+          <h1
+            className="mt-6 mb-0 text-[clamp(27px,6vw,40px)] leading-[1.06] font-bold tracking-[-0.03em] text-ink"
+            style={{ textWrap: 'balance' }}
+          >
+            Convert once, open{' '}
+            <em
+              className="font-normal italic text-primary"
+              style={{ fontFamily: 'var(--font-serif-accent)' }}
+            >
+              instantly.
+            </em>
+          </h1>
+          <p className="mt-3 mb-0 max-w-[54ch] text-[14.5px] text-muted">
+            Turn any <span className="font-mono-num text-ink">.gz</span>,{' '}
+            <span className="font-mono-num text-ink">.zip</span>, or{' '}
+            <span className="font-mono-num text-ink">.tsv</span> dump into a sorted{' '}
+            <span className="font-mono-num text-ink">.bin</span> index that searches directly
+            on disk with minimal RAM — built for large files on desktop and mobile.
+          </p>
 
-        <HistoryCard
-          history={history}
-          onRerun={handleRerunHistory}
-          onClearHistory={() => setHistory([])}
-        />
+          <ConverterTab onOpenBinFile={handleOpenBinFromConverter} />
+        </div>
 
         <footer className="flex flex-wrap items-center justify-between gap-2 pt-6 pb-9 text-[11.5px] text-muted">
           <span>Runs entirely on your device. Checkpoints stay local.</span>
-          <span className="font-mono-num">gzip · csv · tsv · txt</span>
+          <span className="font-mono-num">bin · gzip · zip · csv · tsv · txt</span>
         </footer>
       </main>
     </div>
