@@ -17,7 +17,9 @@ const STORE_BATCH = 'batch';
 const KEY_ACTIVE_META = 'active';
 const KEY_SESSION = 'session';
 const KEY_FILE_HANDLE = 'fileHandle';
+const KEY_SOURCE_FILE = 'sourceFile';
 const KEY_BATCH = 'active';
+const MAX_CACHED_SOURCE_BYTES = 500 * 1024 * 1024;
 
 export type CheckpointStatus = 'indexing' | 'paused' | 'ready';
 
@@ -248,6 +250,61 @@ export async function loadFileHandle(): Promise<PersistedFileHandle | null> {
   }
 }
 
+export async function saveSourceFile(file: File | null): Promise<boolean> {
+  if (file && file.size > MAX_CACHED_SOURCE_BYTES) {
+    return false;
+  }
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readwrite');
+      const store = tx.objectStore(STORE_META);
+      if (file) {
+        store.put(file, KEY_SOURCE_FILE);
+      } else {
+        store.delete(KEY_SOURCE_FILE);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+    return Boolean(file);
+  } catch {
+    return false;
+  }
+}
+
+export async function loadSourceFile(): Promise<File | null> {
+  try {
+    const db = await openDb();
+    return await new Promise<File | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readonly');
+      const req = tx.objectStore(STORE_META).get(KEY_SOURCE_FILE);
+      req.onsuccess = () => {
+        const result = req.result;
+        resolve(result instanceof File ? result : null);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function hasSourceFile(): Promise<boolean> {
+  try {
+    const db = await openDb();
+    return await new Promise<boolean>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readonly');
+      const req = tx.objectStore(STORE_META).getKey(KEY_SOURCE_FILE);
+      req.onsuccess = () => resolve(req.result !== undefined);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return false;
+  }
+}
+
 export async function saveCheckpointMeta(
   meta: CheckpointMeta
 ): Promise<{ ok: boolean; quotaExceeded: boolean }> {
@@ -312,6 +369,7 @@ export async function clearLedgerChunksAndMeta(): Promise<void> {
       const metaStore = tx.objectStore(STORE_META);
       metaStore.delete(KEY_ACTIVE_META);
       metaStore.delete(KEY_FILE_HANDLE);
+      metaStore.delete(KEY_SOURCE_FILE);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });

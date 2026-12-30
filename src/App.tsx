@@ -12,16 +12,19 @@ import {
   clearAllCheckpoints,
   clearLedgerChunksAndMeta,
   deserializeHistory,
+  hasSourceFile,
   hydrateIndexFromChunks,
   loadBatchCheckpoint,
   loadCheckpointMeta,
   loadFileHandle,
   loadSessionSnapshot,
+  loadSourceFile,
   resolveFileFromHandle,
   saveBatchCheckpoint,
   saveCheckpointChunkAndMeta,
   saveFileHandle,
   saveSessionSnapshot,
+  saveSourceFile,
   serializeHistory,
 } from './lib/checkpoint';
 import {
@@ -100,6 +103,7 @@ export default function App() {
   const [ledger, setLedger] = useState<LoadedLedger | null>(null);
   const [pausedCheckpoint, setPausedCheckpoint] = useState<CheckpointMeta | null>(null);
   const [hasSavedHandle, setHasSavedHandle] = useState(false);
+  const [hasSavedSource, setHasSavedSource] = useState(false);
   const [progress, setProgress] = useState<LoadProgress | null>(null);
   const [pendingFileName, setPendingFileName] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -122,6 +126,7 @@ export default function App() {
   const abortReasonRef = useRef<'pause' | 'stop' | 'unmount'>('pause');
   const batchAbortRef = useRef<'pause' | 'stop' | null>(null);
   const fileHandleRef = useRef<PersistedFileHandle | null>(null);
+  const activeFileRef = useRef<File | null>(null);
   const lookupAnchorRef = useRef<HTMLDivElement | null>(null);
   const hydratedRef = useRef(false);
 
@@ -210,11 +215,12 @@ export default function App() {
 
     const restore = async () => {
       try {
-        const [session, meta, savedBatch, savedHandle] = await Promise.all([
+        const [session, meta, savedBatch, savedHandle, cachedSourceExists] = await Promise.all([
           loadSessionSnapshot(),
           loadCheckpointMeta(),
           loadBatchCheckpoint(),
           loadFileHandle(),
+          hasSourceFile(),
         ]);
 
         if (cancelled) return;
@@ -222,6 +228,9 @@ export default function App() {
         if (savedHandle) {
           fileHandleRef.current = savedHandle;
           setHasSavedHandle(true);
+        }
+        if (cachedSourceExists) {
+          setHasSavedSource(true);
         }
 
         if (session) {
@@ -295,6 +304,7 @@ export default function App() {
         } else if (meta && (meta.status === 'indexing' || meta.status === 'paused')) {
           setPausedCheckpoint({ ...meta, status: 'paused' });
           setHasSavedHandle(Boolean(savedHandle));
+          setHasSavedSource(cachedSourceExists);
         }
       } catch {
         // Ignore restore errors and start fresh
@@ -342,6 +352,7 @@ export default function App() {
       setLoadError(null);
       setPausedCheckpoint(null);
       setPendingFileName(file.name);
+      activeFileRef.current = file;
 
       if (options?.clearExistingChunks !== false && !options?.resume) {
         await clearLedgerChunksAndMeta();
@@ -355,6 +366,12 @@ export default function App() {
           setHasSavedHandle(false);
           await saveFileHandle(null);
         }
+        // Cache a local copy in IndexedDB so Resume works after reloads with zero re-selection
+        void saveSourceFile(file).then((saved) => {
+          if (saved && activeFileRef.current === file) {
+            setHasSavedSource(true);
+          }
+        });
       } else if (options?.handle) {
         fileHandleRef.current = options.handle;
         setHasSavedHandle(true);
@@ -405,6 +422,9 @@ export default function App() {
         setPausedCheckpoint(null);
         setProgress(null);
         setPendingFileName(null);
+        // Free cached raw source file once full index chunks are safely stored
+        setHasSavedSource(false);
+        void saveSourceFile(null);
 
         if (options?.rerunQueries && options.rerunQueries.addresses.length > 0) {
           const nextResults = options.rerunQueries.addresses.map((addr) =>
@@ -422,8 +442,10 @@ export default function App() {
 
           if (reason === 'stop') {
             await clearLedgerChunksAndMeta();
+            activeFileRef.current = null;
             fileHandleRef.current = null;
             setHasSavedHandle(false);
+            setHasSavedSource(false);
             setPausedCheckpoint(null);
             setStorageFull(false);
             return;
@@ -437,6 +459,9 @@ export default function App() {
               Boolean(fileHandleRef.current)
             );
             setPausedCheckpoint(meta);
+            if (activeFileRef.current) {
+              setHasSavedSource(true);
+            }
           }
           return;
         }
@@ -561,6 +586,31 @@ export default function App() {
 
   const handleResumeFromCheckpoint = useCallback(async () => {
     if (!pausedCheckpoint) return;
+
+    // 1. Live in-memory File reference (instant after Pause without reload)
+    const memFile = activeFileRef.current;
+    if (
+      memFile &&
+      memFile.name === pausedCheckpoint.fileName &&
+      memFile.size === pausedCheckpoint.fileSize
+    ) {
+      await resumeWithResolvedFile(memFile, pausedCheckpoint, fileHandleRef.current);
+      return;
+    }
+
+    // 2. Cached local source File in IndexedDB (instant after reload in all browsers & iframes)
+    const cachedFile = await loadSourceFile();
+    if (
+      cachedFile &&
+      cachedFile.name === pausedCheckpoint.fileName &&
+      cachedFile.size === pausedCheckpoint.fileSize
+    ) {
+      activeFileRef.current = cachedFile;
+      await resumeWithResolvedFile(cachedFile, pausedCheckpoint, fileHandleRef.current);
+      return;
+    }
+
+    // 3. Saved FileSystemFileHandle (for large files > 500 MB on desktop Chromium)
     let handle = fileHandleRef.current;
     if (!handle) {
       handle = await loadFileHandle();
@@ -570,6 +620,7 @@ export default function App() {
       }
     }
     if (!handle) {
+      setHasSavedSource(false);
       setLoadError('Please re-select the same file to resume from this checkpoint.');
       return;
     }
@@ -578,6 +629,7 @@ export default function App() {
       setLoadError('File access permission was denied. Re-select the same file to resume.');
       return;
     }
+    activeFileRef.current = file;
     await resumeWithResolvedFile(file, pausedCheckpoint, handle);
   }, [pausedCheckpoint, resumeWithResolvedFile]);
 
@@ -602,8 +654,10 @@ export default function App() {
       prev?.index.clear();
       return null;
     });
+    activeFileRef.current = null;
     fileHandleRef.current = null;
     setHasSavedHandle(false);
+    setHasSavedSource(false);
     setPausedCheckpoint(null);
     setProgress(null);
     setPendingFileName(null);
@@ -887,7 +941,7 @@ export default function App() {
         <FileDropCard
           stats={ledger?.stats ?? null}
           pausedCheckpoint={pausedCheckpoint}
-          hasSavedHandle={hasSavedHandle}
+          hasSavedHandle={hasSavedHandle || hasSavedSource}
           progress={progress}
           error={loadError}
           pendingFileName={pendingFileName}
