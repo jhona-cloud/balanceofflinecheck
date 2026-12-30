@@ -407,6 +407,37 @@ export class ShardedBalanceIndex {
     };
   }
 
+  /** Fast batch lookup path that skips BTC format regex validation on misses. */
+  lookupHitOnly(rawAddress: string): { address: string; matchedAddress: string; sats: number } | null {
+    const address = rawAddress.trim();
+    const exact = this.getExact(address);
+    if (exact !== undefined) {
+      return { address, matchedAddress: address, sats: exact };
+    }
+    if (address.length >= 4) {
+      const c0 = address.charCodeAt(0) | 32;
+      if (c0 === 98 || c0 === 116) {
+        const lower = address.toLowerCase();
+        if (lower.startsWith('bc1') || lower.startsWith('tb1') || lower.startsWith('bcrt1')) {
+          if (lower !== address) {
+            const lowerHit = this.getExact(lower);
+            if (lowerHit !== undefined) {
+              return { address, matchedAddress: lower, sats: lowerHit };
+            }
+          }
+          const upper = address.toUpperCase();
+          if (upper !== address) {
+            const upperHit = this.getExact(upper);
+            if (upperHit !== undefined) {
+              return { address, matchedAddress: upper, sats: upperHit };
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
   clear(): void {
     for (let i = 0; i < SHARD_COUNT; i++) {
       this.shards[i] = {

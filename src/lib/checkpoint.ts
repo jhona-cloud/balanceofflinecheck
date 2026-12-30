@@ -92,6 +92,7 @@ export interface BatchCheckpoint {
   foundCount: number;
   totalSats: string;
   hits: BatchHit[];
+  nextBucket?: number;
   updatedAt: number;
 }
 

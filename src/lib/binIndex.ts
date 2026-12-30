@@ -142,8 +142,9 @@ export function parseBinHeader(bytes: ArrayBuffer): BinHeader {
   };
 }
 
-function binarySearchBucket(
+function binarySearchBucketAt(
   dv: DataView,
+  baseByteOffset: number,
   count: number,
   h0: number,
   h1: number,
@@ -159,7 +160,7 @@ function binarySearchBucket(
 
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
-    const off = mid * BIN_RECORD_SIZE;
+    const off = baseByteOffset + mid * BIN_RECORD_SIZE;
 
     const r0 = dv.getUint32(off, true);
     if (r0 !== t0) {
@@ -189,6 +190,17 @@ function binarySearchBucket(
     return Number(dv.getBigUint64(off + 16, true));
   }
   return undefined;
+}
+
+function binarySearchBucket(
+  dv: DataView,
+  count: number,
+  h0: number,
+  h1: number,
+  h2: number,
+  h3: number
+): number | undefined {
+  return binarySearchBucketAt(dv, 0, count, h0, h1, h2, h3);
 }
 
 /**
@@ -442,6 +454,285 @@ export class DiskBalanceIndex {
     }
 
     return Array.from(matched.values()).sort((a, b) => a.idx - b.idx);
+  }
+
+  /**
+   * Single-pass coalesced sequential sweep for large batches (10k–1M+ addresses).
+   * Hashes and buckets all queries once into compact CSR TypedArrays (~21 bytes/query),
+   * then reads the .bin file ONCE in sequential 8 MB windows instead of doing
+   * hundreds of thousands of random 22 KB file.slice() calls.
+   */
+  async sweepBatchAsync(options: {
+    addresses: string[];
+    startBucket?: number;
+    existingMatchedIdx?: number[];
+    shouldAbort?: () => 'pause' | 'stop' | null;
+    onHit: (hit: { idx: number; address: string; matchedAddress: string; sats: number }) => void;
+    onProgress: (info: { checked: number; nextBucket: number; done: boolean }) => void;
+  }): Promise<{ status: 'done' | 'paused' | 'stopped'; checked: number; nextBucket: number }> {
+    const {
+      addresses,
+      startBucket = 0,
+      existingMatchedIdx,
+      shouldAbort,
+      onHit,
+      onProgress,
+    } = options;
+    const file = this.file;
+    const total = addresses.length;
+    if (!file || total === 0) {
+      return { status: 'done', checked: total, nextBucket: BIN_BUCKET_COUNT };
+    }
+
+    // For tiny batches, avoid allocating 65k-bucket CSR arrays — just read touched buckets directly
+    if (total <= 2500 && startBucket === 0) {
+      const hits = await this.lookupBatchSliceAsync(addresses, 0, total);
+      for (let i = 0; i < hits.length; i++) {
+        onHit(hits[i]);
+      }
+      onProgress({ checked: total, nextBucket: BIN_BUCKET_COUNT, done: true });
+      return { status: 'done', checked: total, nextBucket: BIN_BUCKET_COUNT };
+    }
+
+    const prefix = this.prefix;
+    const matchedFlags = new Uint8Array(total);
+    if (existingMatchedIdx) {
+      for (let i = 0; i < existingMatchedIdx.length; i++) {
+        const idx = existingMatchedIdx[i];
+        if (idx >= 0 && idx < total) matchedFlags[idx] = 1;
+      }
+    }
+
+    // Pass A: count query candidates per bucket (CSR sizing)
+    const bCount = new Uint32Array(BIN_BUCKET_COUNT);
+    const bUnique = new Uint32Array(BIN_BUCKET_COUNT);
+    let skippedImmediate = 0;
+    let totalCandidates = 0;
+    const isBech32Prefix = (s: string): boolean => {
+      if (s.length < 4) return false;
+      const c0 = s.charCodeAt(0) | 32;
+      if (c0 === 98) {
+        // 'b': bc1 or bcrt1
+        const c1 = s.charCodeAt(1) | 32;
+        if (c1 === 99) {
+          if (s.charCodeAt(2) === 49) return true;
+          return (
+            s.length >= 6 &&
+            (s.charCodeAt(2) | 32) === 114 &&
+            (s.charCodeAt(3) | 32) === 116 &&
+            s.charCodeAt(4) === 49
+          );
+        }
+      } else if (c0 === 116) {
+        // 't': tb1
+        return (s.charCodeAt(1) | 32) === 98 && s.charCodeAt(2) === 49;
+      }
+      return false;
+    };
+
+    const countCandidate = (candidate: string, isPrimary: boolean) => {
+      hashAddress128(candidate, BIN_HASH_TMP);
+      const b = BIN_HASH_TMP[0] >>> 16;
+      if (prefix[b] === prefix[b + 1]) {
+        if (isPrimary) skippedImmediate++;
+        return;
+      }
+      bCount[b]++;
+      if (isPrimary) bUnique[b]++;
+      totalCandidates++;
+    };
+
+    let lastYield = performance.now();
+    for (let i = 0; i < total; i++) {
+      const addr = addresses[i].trim();
+      if (!addr) {
+        skippedImmediate++;
+        continue;
+      }
+      countCandidate(addr, true);
+      if (isBech32Prefix(addr)) {
+        const lower = addr.toLowerCase();
+        if (lower !== addr) countCandidate(lower, false);
+        const upper = addr.toUpperCase();
+        if (upper !== addr && upper !== lower) countCandidate(upper, false);
+      }
+      if ((i & 0x7fff) === 0x7fff) {
+        const abort = shouldAbort?.() ?? null;
+        if (abort === 'stop') {
+          return { status: 'stopped', checked: 0, nextBucket: startBucket };
+        }
+        const now = performance.now();
+        if (now - lastYield >= 24) {
+          lastYield = now;
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+    }
+
+    // Build CSR offsets
+    const bOffset = new Uint32Array(BIN_BUCKET_COUNT + 1);
+    let running = 0;
+    for (let b = 0; b < BIN_BUCKET_COUNT; b++) {
+      bOffset[b] = running;
+      running += bCount[b];
+    }
+    bOffset[BIN_BUCKET_COUNT] = running;
+
+    const qOrigIdx = new Uint32Array(totalCandidates);
+    const qH0 = new Uint32Array(totalCandidates);
+    const qH1 = new Uint32Array(totalCandidates);
+    const qH2 = new Uint32Array(totalCandidates);
+    const qH3 = new Uint32Array(totalCandidates);
+    const qKind = new Uint8Array(totalCandidates); // 0=exact, 1=lower, 2=upper
+    const bWrite = bOffset.slice(0, BIN_BUCKET_COUNT);
+
+    // Track checked count for buckets already skipped before startBucket
+    let checked = skippedImmediate;
+    for (let b = 0; b < startBucket; b++) {
+      checked += bUnique[b];
+    }
+
+    // Pass B: scatter hashes into compact flat TypedArrays grouped by bucket
+    const scatter = (idx: number, candidate: string, kind: number) => {
+      hashAddress128(candidate, BIN_HASH_TMP);
+      const h0 = BIN_HASH_TMP[0];
+      const b = h0 >>> 16;
+      if (prefix[b] === prefix[b + 1]) return;
+      const pos = bWrite[b]++;
+      qOrigIdx[pos] = idx;
+      qH0[pos] = h0;
+      qH1[pos] = BIN_HASH_TMP[1];
+      qH2[pos] = BIN_HASH_TMP[2];
+      qH3[pos] = BIN_HASH_TMP[3];
+      qKind[pos] = kind;
+    };
+
+    for (let i = 0; i < total; i++) {
+      const addr = addresses[i].trim();
+      if (!addr) continue;
+      scatter(i, addr, 0);
+      if (isBech32Prefix(addr)) {
+        const lower = addr.toLowerCase();
+        if (lower !== addr) scatter(i, lower, 1);
+        const upper = addr.toUpperCase();
+        if (upper !== addr && upper !== lower) scatter(i, upper, 2);
+      }
+      if ((i & 0x7fff) === 0x7fff) {
+        const abort = shouldAbort?.() ?? null;
+        if (abort === 'stop') {
+          return { status: 'stopped', checked, nextBucket: startBucket };
+        }
+        const now = performance.now();
+        if (now - lastYield >= 24) {
+          lastYield = now;
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+    }
+
+    onProgress({ checked, nextBucket: startBucket, done: false });
+
+    // Pass C: Coalesced sequential 8 MB window reads across buckets [startBucket..65535]
+    const WINDOW_BYTES = 8 * 1024 * 1024;
+    const GAP_COALESCE_BYTES = 256 * 1024;
+    let b = startBucket;
+
+    while (b < BIN_BUCKET_COUNT) {
+      const abort = shouldAbort?.() ?? null;
+      if (abort === 'stop') {
+        return { status: 'stopped', checked, nextBucket: b };
+      }
+      if (abort === 'pause') {
+        return { status: 'paused', checked, nextBucket: b };
+      }
+
+      // Skip buckets with no queries or no records
+      if (bCount[b] === 0 || prefix[b] === prefix[b + 1]) {
+        checked += bUnique[b];
+        b++;
+        continue;
+      }
+
+      const winStartBucket = b;
+      const winStartRec = prefix[winStartBucket];
+      let winEndRec = prefix[winStartBucket + 1];
+      let winEndBucket = winStartBucket + 1;
+      let nextB = winStartBucket + 1;
+
+      while (nextB < BIN_BUCKET_COUNT) {
+        if (bCount[nextB] === 0 || prefix[nextB] === prefix[nextB + 1]) {
+          nextB++;
+          continue;
+        }
+        const gapBytes = (prefix[nextB] - winEndRec) * BIN_RECORD_SIZE;
+        const projectedBytes = (prefix[nextB + 1] - winStartRec) * BIN_RECORD_SIZE;
+        if (gapBytes <= GAP_COALESCE_BYTES && projectedBytes <= WINDOW_BYTES) {
+          winEndRec = prefix[nextB + 1];
+          winEndBucket = nextB + 1;
+          nextB++;
+        } else {
+          break;
+        }
+      }
+
+      const sliceStart = BIN_RECORDS_OFFSET + winStartRec * BIN_RECORD_SIZE;
+      const sliceEnd = BIN_RECORDS_OFFSET + winEndRec * BIN_RECORD_SIZE;
+      const buf = await file.slice(sliceStart, sliceEnd).arrayBuffer();
+      const dv = new DataView(buf);
+
+      for (let curB = winStartBucket; curB < winEndBucket; curB++) {
+        checked += bUnique[curB];
+        const qStart = bOffset[curB];
+        const qEnd = bOffset[curB + 1];
+        if (qStart === qEnd) continue;
+        const recStart = prefix[curB];
+        const recCount = prefix[curB + 1] - recStart;
+        if (recCount <= 0) continue;
+
+        const baseOff = (recStart - winStartRec) * BIN_RECORD_SIZE;
+        for (let qi = qStart; qi < qEnd; qi++) {
+          const origIdx = qOrigIdx[qi];
+          if (matchedFlags[origIdx] === 1) continue;
+          const sats = binarySearchBucketAt(
+            dv,
+            baseOff,
+            recCount,
+            qH0[qi],
+            qH1[qi],
+            qH2[qi],
+            qH3[qi]
+          );
+          if (sats !== undefined) {
+            matchedFlags[origIdx] = 1;
+            const rawAddr = addresses[origIdx].trim();
+            const kind = qKind[qi];
+            onHit({
+              idx: origIdx,
+              address: rawAddr,
+              matchedAddress:
+                kind === 1
+                  ? rawAddr.toLowerCase()
+                  : kind === 2
+                  ? rawAddr.toUpperCase()
+                  : rawAddr,
+              sats,
+            });
+          }
+        }
+      }
+
+      b = winEndBucket;
+      onProgress({ checked, nextBucket: b, done: b >= BIN_BUCKET_COUNT });
+
+      const now = performance.now();
+      if (now - lastYield >= 16) {
+        lastYield = now;
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    }
+
+    onProgress({ checked: total, nextBucket: BIN_BUCKET_COUNT, done: true });
+    return { status: 'done', checked: total, nextBucket: BIN_BUCKET_COUNT };
   }
 
   clear(): void {

@@ -69,7 +69,6 @@ const BATCH_SLICE_MS = 20;
 const BATCH_UI_INTERVAL_MS = 120;
 const BATCH_CHECKPOINT_INTERVAL_MS = 1500;
 const BATCH_FAST_THRESHOLD = 5000;
-const DISK_BATCH_CHUNK = 4000;
 
 function snapshotToMeta(snap: CheckpointSnapshot, hasFileHandle: boolean): CheckpointMeta {
   const nextChunkCount =
@@ -930,7 +929,8 @@ export default function App() {
       addresses: string[],
       startCursor: number,
       existingHits: BatchHit[],
-      existingTotalSats: bigint
+      existingTotalSats: bigint,
+      startBucket = 0
     ) => {
       if (!ledger) return;
 
@@ -960,6 +960,7 @@ export default function App() {
 
       const hits: BatchHit[] = existingHits.slice();
       let cursor = startCursor;
+      let nextBucket = startBucket;
       let totalSats = existingTotalSats;
       let chunkSats = 0;
       const flushChunkSats = () => {
@@ -978,11 +979,12 @@ export default function App() {
           foundCount: hits.length,
           totalSats: totalSats.toString(),
           hits: hits.slice(),
+          nextBucket: isDisk ? nextBucket : undefined,
           updatedAt: Date.now(),
         };
       };
 
-      if (startCursor === 0) {
+      if (startCursor === 0 && startBucket === 0) {
         const startMeta = makeMeta('running');
         setBatchCheckpoint(startMeta);
         void saveBatchStart(addresses, startMeta);
@@ -996,38 +998,15 @@ export default function App() {
       const index = ledger.index;
       const total = addresses.length;
 
-      while (cursor < total) {
-        const abortReason = batchAbortRef.current;
-        if (abortReason === 'stop') {
-          setIsBatchRunning(false);
-          setBatchCheckpoint(null);
-          setBatchRate(0);
-          batchQueueRef.current = null;
-          batchAbortRef.current = null;
-          void clearBatchCheckpoint();
-          return;
-        }
-        if (abortReason === 'pause') {
-          const pausedMeta = makeMeta('paused');
-          setResults(materializeBatchResults(addresses, cursor, hits));
-          setBatchCheckpoint(pausedMeta);
-          setBatchRate(0);
-          setIsBatchRunning(false);
-          batchAbortRef.current = null;
-          await saveBatchProgress(pausedMeta);
-          return;
-        }
-
-        if (isDisk) {
-          const diskIndex = ledger.index as DiskBalanceIndex;
-          const innerEnd = Math.min(total, cursor + DISK_BATCH_CHUNK);
-          const foundHits = await diskIndex.lookupBatchSliceAsync(
-            addresses,
-            cursor,
-            innerEnd
-          );
-          for (let h = 0; h < foundHits.length; h++) {
-            const fh = foundHits[h];
+      if (isDisk) {
+        const diskIndex = ledger.index as DiskBalanceIndex;
+        const existingMatchedIdx = existingHits.map((h) => h.idx);
+        const sweepRes = await diskIndex.sweepBatchAsync({
+          addresses,
+          startBucket,
+          existingMatchedIdx,
+          shouldAbort: () => batchAbortRef.current,
+          onHit: (fh) => {
             hits.push({
               idx: fh.idx,
               address: fh.address,
@@ -1039,25 +1018,93 @@ export default function App() {
               totalSats += BigInt(chunkSats);
               chunkSats = 0;
             }
+          },
+          onProgress: (info) => {
+            cursor = info.checked;
+            nextBucket = info.nextBucket;
+            const now = performance.now();
+            if (now - lastUiUpdate >= BATCH_UI_INTERVAL_MS || info.done) {
+              lastUiUpdate = now;
+              const elapsedSec = Math.max(0.001, (now - startedAt) / 1000);
+              setBatchRate(Math.max(0, Math.round((cursor - startCursor) / elapsedSec)));
+              setBatchCheckpoint(makeMeta(info.done ? 'done' : 'running'));
+            }
+            if (!info.done && now - lastCheckpointAt >= BATCH_CHECKPOINT_INTERVAL_MS) {
+              lastCheckpointAt = now;
+              void saveBatchProgress(makeMeta('running'));
+            }
+          },
+        });
+
+        cursor = sweepRes.checked;
+        nextBucket = sweepRes.nextBucket;
+
+        if (sweepRes.status === 'stopped') {
+          setIsBatchRunning(false);
+          setBatchCheckpoint(null);
+          setBatchRate(0);
+          batchQueueRef.current = null;
+          batchAbortRef.current = null;
+          void clearBatchCheckpoint();
+          return;
+        }
+        if (sweepRes.status === 'paused') {
+          const pausedMeta = makeMeta('paused');
+          // Show confirmed hits found so far while paused mid-sweep
+          setResults(
+            hits.map((h) => ({
+              address: h.address,
+              matchedAddress: h.matchedAddress,
+              found: true,
+              sats: h.sats,
+              isValidFormat: looksLikeBtcAddress(h.address),
+            }))
+          );
+          setBatchCheckpoint(pausedMeta);
+          setBatchRate(0);
+          setIsBatchRunning(false);
+          batchAbortRef.current = null;
+          await saveBatchProgress(pausedMeta);
+          return;
+        }
+      } else {
+        while (cursor < total) {
+          const abortReason = batchAbortRef.current;
+          if (abortReason === 'stop') {
+            setIsBatchRunning(false);
+            setBatchCheckpoint(null);
+            setBatchRate(0);
+            batchQueueRef.current = null;
+            batchAbortRef.current = null;
+            void clearBatchCheckpoint();
+            return;
           }
-          cursor = innerEnd;
-        } else {
-          // Time-boxed tight lookup loop (10,000–40,000+ lookups per frame!)
+          if (abortReason === 'pause') {
+            const pausedMeta = makeMeta('paused');
+            setResults(materializeBatchResults(addresses, cursor, hits));
+            setBatchCheckpoint(pausedMeta);
+            setBatchRate(0);
+            setIsBatchRunning(false);
+            batchAbortRef.current = null;
+            await saveBatchProgress(pausedMeta);
+            return;
+          }
+
+          // Time-boxed tight lookup loop (skips format regex on misses)
           const ramIndex = index as ShardedBalanceIndex;
           const sliceStart = performance.now();
           do {
             const innerEnd = Math.min(total, cursor + 2000);
             for (let i = cursor; i < innerEnd; i++) {
-              const addr = addresses[i];
-              const res = ramIndex.lookup(addr);
-              if (res.found) {
+              const hit = ramIndex.lookupHitOnly(addresses[i]);
+              if (hit !== null) {
                 hits.push({
                   idx: i,
-                  address: res.address,
-                  matchedAddress: res.matchedAddress,
-                  sats: res.sats,
+                  address: hit.address,
+                  matchedAddress: hit.matchedAddress,
+                  sats: hit.sats,
                 });
-                chunkSats += res.sats;
+                chunkSats += hit.sats;
                 if (chunkSats >= 1e15) {
                   totalSats += BigInt(chunkSats);
                   chunkSats = 0;
@@ -1066,23 +1113,23 @@ export default function App() {
             }
             cursor = innerEnd;
           } while (cursor < total && performance.now() - sliceStart < BATCH_SLICE_MS);
-        }
 
-        const now = performance.now();
-        if (now - lastUiUpdate >= BATCH_UI_INTERVAL_MS || cursor >= total) {
-          lastUiUpdate = now;
-          const elapsedSec = Math.max(0.001, (now - startedAt) / 1000);
-          setBatchRate(Math.round((cursor - startCursor) / elapsedSec));
-          setBatchCheckpoint(makeMeta(cursor < total ? 'running' : 'done'));
-        }
+          const now = performance.now();
+          if (now - lastUiUpdate >= BATCH_UI_INTERVAL_MS || cursor >= total) {
+            lastUiUpdate = now;
+            const elapsedSec = Math.max(0.001, (now - startedAt) / 1000);
+            setBatchRate(Math.round((cursor - startCursor) / elapsedSec));
+            setBatchCheckpoint(makeMeta(cursor < total ? 'running' : 'done'));
+          }
 
-        if (cursor < total && now - lastCheckpointAt >= BATCH_CHECKPOINT_INTERVAL_MS) {
-          lastCheckpointAt = now;
-          void saveBatchProgress(makeMeta('running'));
-        }
+          if (cursor < total && now - lastCheckpointAt >= BATCH_CHECKPOINT_INTERVAL_MS) {
+            lastCheckpointAt = now;
+            void saveBatchProgress(makeMeta('running'));
+          }
 
-        if (cursor < total) {
-          await new Promise((r) => setTimeout(r, 0));
+          if (cursor < total) {
+            await new Promise((r) => setTimeout(r, 0));
+          }
         }
       }
 
@@ -1125,7 +1172,8 @@ export default function App() {
       addresses,
       batchCheckpoint.cursor,
       batchCheckpoint.hits,
-      BigInt(batchCheckpoint.totalSats || '0')
+      BigInt(batchCheckpoint.totalSats || '0'),
+      batchCheckpoint.nextBucket ?? 0
     );
   }, [batchCheckpoint, runBatchCheck]);
 
